@@ -31,7 +31,8 @@ import {
   reconcileOfficialGrade7Banks,
   reconcileOfficialGrade8Banks,
   reconcileOfficialGrade9Banks,
-  reconcileOfficialPaiBtqPjokIpa9Banks
+  reconcileOfficialPaiBtqPjokIpa9Banks,
+  reconcileOfficialInfPrakaryaBanks
 } from './data/seedData';
 import { 
   loadFromStorage, 
@@ -158,17 +159,22 @@ export default function App() {
       grade9Reconciled.questionBank,
       grade9Reconciled.exams
     );
+    const infPrakaryaReconciled = reconcileOfficialInfPrakaryaBanks(
+      paiBtqPjokIpa9Reconciled.questionBank,
+      paiBtqPjokIpa9Reconciled.exams
+    );
     if (
       mathReconciled.migrated ||
       grade7Reconciled.migrated ||
       grade8Reconciled.migrated ||
       grade9Reconciled.migrated ||
-      paiBtqPjokIpa9Reconciled.migrated
+      paiBtqPjokIpa9Reconciled.migrated ||
+      infPrakaryaReconciled.migrated
     ) {
-      saveToStorage(STORAGE_KEYS.QUESTIONS, paiBtqPjokIpa9Reconciled.questionBank);
-      saveToStorage(STORAGE_KEYS.EXAMS, paiBtqPjokIpa9Reconciled.exams);
+      saveToStorage(STORAGE_KEYS.QUESTIONS, infPrakaryaReconciled.questionBank);
+      saveToStorage(STORAGE_KEYS.EXAMS, infPrakaryaReconciled.exams);
     }
-    return paiBtqPjokIpa9Reconciled.questionBank;
+    return infPrakaryaReconciled.questionBank;
   });
   const [exams, setExams] = useState<ExamSchedule[]>(() => {
     const loaded = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
@@ -187,9 +193,13 @@ export default function App() {
         grade8Reconciled.questionBank,
         grade8Reconciled.exams
       );
-      return reconcileOfficialPaiBtqPjokIpa9Banks(
+      const paiBtqPjokIpa9Reconciled = reconcileOfficialPaiBtqPjokIpa9Banks(
         grade9Reconciled.questionBank,
         grade9Reconciled.exams
+      );
+      return reconcileOfficialInfPrakaryaBanks(
+        paiBtqPjokIpa9Reconciled.questionBank,
+        paiBtqPjokIpa9Reconciled.exams
       ).exams;
     }
     return INITIAL_EXAMS;
@@ -606,19 +616,23 @@ export default function App() {
           serverGrade9Reconciled.questionBank,
           serverGrade9Reconciled.exams
         );
+        const serverInfPrakaryaReconciled = reconcileOfficialInfPrakaryaBanks(
+          serverPaiBtqPjokIpa9Reconciled.questionBank,
+          serverPaiBtqPjokIpa9Reconciled.exams
+        );
         // Never let local server fallback overwrite schedules fetched from Supabase
         if (!hasSupabaseSchedules && Array.isArray(d.exams) && d.exams.length > 0) {
-          setExams(serverPaiBtqPjokIpa9Reconciled.exams);
-          examsRef.current = serverPaiBtqPjokIpa9Reconciled.exams;
-          defaultExam = serverPaiBtqPjokIpa9Reconciled.exams[0];
+          setExams(serverInfPrakaryaReconciled.exams);
+          examsRef.current = serverInfPrakaryaReconciled.exams;
+          defaultExam = serverInfPrakaryaReconciled.exams[0];
         }
         if (!isSupabaseConfigured && Array.isArray(d.sessions)) {
           baseSessions = d.sessions;
         }
         if (d.questionBank) {
-          nextQuestionBank = serverPaiBtqPjokIpa9Reconciled.questionBank;
-          setQuestionBank(serverPaiBtqPjokIpa9Reconciled.questionBank);
-          questionBankRef.current = serverPaiBtqPjokIpa9Reconciled.questionBank;
+          nextQuestionBank = serverInfPrakaryaReconciled.questionBank;
+          setQuestionBank(serverInfPrakaryaReconciled.questionBank);
+          questionBankRef.current = serverInfPrakaryaReconciled.questionBank;
         }
         if (Array.isArray(d.auditLogs)) setAuditLogs(d.auditLogs);
       }

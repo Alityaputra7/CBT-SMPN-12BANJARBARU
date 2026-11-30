@@ -195,6 +195,7 @@ import {
   GRADE_8_UPLOADED_OFFICIAL_QUESTIONS,
   GRADE_9_UPLOADED_OFFICIAL_QUESTIONS,
   PAI_BTQ_PJOK_IPA9_UPLOADED_OFFICIAL_QUESTIONS,
+  INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS,
   OFFICIAL_EXAM_SCHEDULES_ALL
 } from './officialCurriculumQuestions';
 
@@ -841,6 +842,71 @@ export function reconcileOfficialPaiBtqPjokIpa9Banks(
     migrated: true,
   };
 }
+
+/**
+ * Reconciles cached localStorage / server-disk questionBank & exams with the 6 newly uploaded
+ * verbatim official banks: Informatika (VII=30, VIII=40, IX=31 => 101) and Prakarya (VII=30,
+ * VIII=30, IX=29 => 89), totaling 190 questions, and ensures ex-inf-2026 & ex-seni-2026
+ * schedules exist without clobbering existing official banks or custom teacher questions.
+ */
+export function reconcileOfficialInfPrakaryaBanks(
+  loadedBank?: QuestionBank | null,
+  loadedExams?: ExamSchedule[] | null
+): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
+  const safeBank: QuestionBank =
+    loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
+  const safeExams: ExamSchedule[] =
+    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+
+  const existingIds = new Set(safeBank.questions.map(q => q.id));
+  const hasAllMarkers =
+    existingIds.has('inf-vii-1') &&
+    existingIds.has('inf-viii-1') &&
+    existingIds.has('inf-viii-40') &&
+    existingIds.has('inf-ix-1') &&
+    existingIds.has('inf-ix-31') &&
+    existingIds.has('pky-vii-1') &&
+    existingIds.has('pky-viii-1') &&
+    existingIds.has('pky-ix-1') &&
+    existingIds.has('pky-ix-29');
+
+  const existingExamIds = new Set(safeExams.map(e => e.id));
+  const hasInfAndPrakaryaSchedules =
+    existingExamIds.has('ex-inf-2026') && existingExamIds.has('ex-seni-2026');
+
+  if (hasAllMarkers && hasInfAndPrakaryaSchedules) {
+    return {
+      questionBank: safeBank,
+      exams: safeExams,
+      migrated: false,
+    };
+  }
+
+  const incomingIds = new Set(INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS.map(q => q.id));
+  const preservedQuestions = safeBank.questions.filter(q => !incomingIds.has(q.id));
+  const mergedQuestions = [...INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
+
+  const updatedExams = [...safeExams];
+  for (const reqId of ['ex-inf-2026', 'ex-seni-2026']) {
+    if (!existingExamIds.has(reqId)) {
+      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
+      if (template) {
+        updatedExams.push(template);
+      }
+    }
+  }
+
+  return {
+    questionBank: {
+      ...safeBank,
+      totalQuestions: mergedQuestions.length,
+      questions: mergedQuestions,
+    },
+    exams: updatedExams,
+    migrated: true,
+  };
+}
+
 
 
 

@@ -22,7 +22,11 @@ import {
   createInitialStudentSessions,
   reconcileOfficialTeachersAndSubjects,
   reconcileOfficialMathQuestions,
-  reconcileOfficialGrade7Banks
+  reconcileOfficialGrade7Banks,
+  reconcileOfficialGrade8Banks,
+  reconcileOfficialGrade9Banks,
+  reconcileOfficialPaiBtqPjokIpa9Banks,
+  reconcileOfficialInfPrakaryaBanks
 } from '../data/seedData';
 
 export interface CbtStorePayload {
@@ -111,13 +115,29 @@ export async function fetchServerData(): Promise<CbtServerDataResponse | null> {
         mathReconciled.questionBank,
         mathReconciled.exams
       );
+      const grade8Reconciled = reconcileOfficialGrade8Banks(
+        grade7Reconciled.questionBank,
+        grade7Reconciled.exams
+      );
+      const grade9Reconciled = reconcileOfficialGrade9Banks(
+        grade8Reconciled.questionBank,
+        grade8Reconciled.exams
+      );
+      const paiBtqPjokIpa9Reconciled = reconcileOfficialPaiBtqPjokIpa9Banks(
+        grade9Reconciled.questionBank,
+        grade9Reconciled.exams
+      );
+      const infPrakaryaReconciled = reconcileOfficialInfPrakaryaBanks(
+        paiBtqPjokIpa9Reconciled.questionBank,
+        paiBtqPjokIpa9Reconciled.exams
+      );
       cachedStore = {
         ...cachedStore,
         ...json.data,
         teachers: reconciled.teachers,
         subjects: reconciled.subjects,
-        questionBank: grade7Reconciled.questionBank,
-        exams: grade7Reconciled.exams,
+        questionBank: infPrakaryaReconciled.questionBank,
+        exams: infPrakaryaReconciled.exams,
       };
       if (json.version) currentVersion = json.version;
       if (json.lastUpdated) lastUpdatedTimestamp = json.lastUpdated;

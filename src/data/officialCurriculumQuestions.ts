@@ -24,6 +24,12 @@ import { BTQ_KELAS_9_QUESTIONS } from './grade9BtqQuestions';
 import { PJOK_KELAS_7_QUESTIONS } from './grade7PjokQuestions';
 import { PJOK_KELAS_8_QUESTIONS } from './grade8PjokQuestions';
 import { PJOK_KELAS_9_QUESTIONS } from './grade9PjokQuestions';
+import { INF_KELAS_7_QUESTIONS } from './grade7InfQuestions';
+import { INF_KELAS_8_QUESTIONS } from './grade8InfQuestions';
+import { INF_KELAS_9_QUESTIONS } from './grade9InfQuestions';
+import { PRAKARYA_KELAS_7_QUESTIONS } from './grade7PrakaryaQuestions';
+import { PRAKARYA_KELAS_8_QUESTIONS } from './grade8PrakaryaQuestions';
+import { PRAKARYA_KELAS_9_QUESTIONS } from './grade9PrakaryaQuestions';
 
 // =========================================================================
 // 1. BAHASA INGGRIS (BIG) - 25 SOAL (20 PG + 5 URAIAN)
@@ -2503,14 +2509,26 @@ export const PAI_BTQ_PJOK_IPA9_UPLOADED_OFFICIAL_QUESTIONS: Question[] = [
   ...IPA_KELAS_9_QUESTIONS
 ];
 
-// Combine all official curriculum questions (100% verbatim uploaded PDFs across all 9 subjects & 3 grades):
-// 60 MTK (20 VII + 20 VIII + 20 IX) + 136 Kelas VII + 136 Kelas VIII + 111 Kelas IX (IPS/BIN/BIG/PPKn) + 311 (PAI/BTQ/PJOK/IPA IX) = 754 total
+// Combine 6 newly uploaded verbatim Informatika & Prakarya banks (Kelas VII, VIII, IX):
+// INF VII (30) + INF VIII (40) + INF IX (31) + Prakarya VII (30) + Prakarya VIII (30) + Prakarya IX (29) = 190 total
+export const INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS: Question[] = [
+  ...INF_KELAS_7_QUESTIONS,
+  ...INF_KELAS_8_QUESTIONS,
+  ...INF_KELAS_9_QUESTIONS,
+  ...PRAKARYA_KELAS_7_QUESTIONS,
+  ...PRAKARYA_KELAS_8_QUESTIONS,
+  ...PRAKARYA_KELAS_9_QUESTIONS
+];
+
+// Combine all official curriculum questions (100% verbatim uploaded PDFs across all 11 subjects & 3 grades):
+// 60 MTK (20 VII + 20 VIII + 20 IX) + 136 Kelas VII + 136 Kelas VIII + 111 Kelas IX (IPS/BIN/BIG/PPKn) + 311 (PAI/BTQ/PJOK/IPA IX) + 190 (INF/Prakarya VII-IX) = 944 total
 export const CURRICULUM_OFFICIAL_QUESTIONS: Question[] = [
   ...MTK_OFFICIAL_QUESTIONS,
   ...GRADE_7_UPLOADED_OFFICIAL_QUESTIONS,
   ...GRADE_8_UPLOADED_OFFICIAL_QUESTIONS,
   ...GRADE_9_UPLOADED_OFFICIAL_QUESTIONS,
-  ...PAI_BTQ_PJOK_IPA9_UPLOADED_OFFICIAL_QUESTIONS
+  ...PAI_BTQ_PJOK_IPA9_UPLOADED_OFFICIAL_QUESTIONS,
+  ...INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS
 ];
 
 const getTodayDateStr = () => {
@@ -2690,6 +2708,44 @@ export const OFFICIAL_EXAM_SCHEDULES_ALL: ExamSchedule[] = [
     randomizeOptions: true,
     questionBankId: 'qbank-pjok',
     totalQuestions: 36,
+    status: 'ongoing' as const,
+    tokenRequired: true
+  },
+  {
+    id: 'ex-inf-2026',
+    title: 'UAS Semester Ganjil - Informatika',
+    subjectId: 'sbj-inf',
+    subjectName: 'Teknologi dan Informatika',
+    targetClassIds: ['cls-1', 'cls-8a', 'cls-8b', 'cls-9'],
+    targetClassNames: ['VII', 'VIII-A', 'VIII-B', 'IX'],
+    date: getTodayDateStr(),
+    startTime: '07:00',
+    endTime: '23:59',
+    durationMinutes: 90,
+    kkm: 75,
+    randomizeQuestions: true,
+    randomizeOptions: true,
+    questionBankId: 'qbank-inf',
+    totalQuestions: 30,
+    status: 'ongoing' as const,
+    tokenRequired: true
+  },
+  {
+    id: 'ex-seni-2026',
+    title: 'UAS Semester Ganjil - Prakarya',
+    subjectId: 'sbj-seni',
+    subjectName: 'Seni dan Prakarya',
+    targetClassIds: ['cls-1', 'cls-8a', 'cls-8b', 'cls-9'],
+    targetClassNames: ['VII', 'VIII-A', 'VIII-B', 'IX'],
+    date: getTodayDateStr(),
+    startTime: '07:00',
+    endTime: '23:59',
+    durationMinutes: 90,
+    kkm: 75,
+    randomizeQuestions: true,
+    randomizeOptions: true,
+    questionBankId: 'qbank-seni',
+    totalQuestions: 30,
     status: 'ongoing' as const,
     tokenRequired: true
   }

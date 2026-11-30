@@ -23,6 +23,7 @@ import {
   reconcileOfficialGrade8Banks,
   reconcileOfficialGrade9Banks,
   reconcileOfficialPaiBtqPjokIpa9Banks,
+  reconcileOfficialInfPrakaryaBanks,
 } from './src/data/seedData';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -112,18 +113,23 @@ try {
         grade9Reconciled.questionBank,
         grade9Reconciled.exams
       );
+      const infPrakaryaReconciled = reconcileOfficialInfPrakaryaBanks(
+        paiBtqPjokIpa9Reconciled.questionBank,
+        paiBtqPjokIpa9Reconciled.exams
+      );
       if (
         diskReconciled.migrated ||
         mathReconciled.migrated ||
         grade7Reconciled.migrated ||
         grade8Reconciled.migrated ||
         grade9Reconciled.migrated ||
-        paiBtqPjokIpa9Reconciled.migrated
+        paiBtqPjokIpa9Reconciled.migrated ||
+        infPrakaryaReconciled.migrated
       ) {
         inMemoryStore.teachers = diskReconciled.teachers;
         inMemoryStore.subjects = diskReconciled.subjects;
-        inMemoryStore.questionBank = paiBtqPjokIpa9Reconciled.questionBank;
-        inMemoryStore.exams = paiBtqPjokIpa9Reconciled.exams;
+        inMemoryStore.questionBank = infPrakaryaReconciled.questionBank;
+        inMemoryStore.exams = infPrakaryaReconciled.exams;
         storeVersion++;
         lastUpdated = Date.now();
         saveStoreToDisk();
