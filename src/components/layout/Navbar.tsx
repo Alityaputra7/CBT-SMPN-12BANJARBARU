@@ -83,7 +83,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               activeSection === 'panduan' ? 'text-blue-600 font-semibold' : ''
             }`}
           >
-            Panduan & SEB
+            Panduan &amp; SOP
           </button>
         </nav>
 

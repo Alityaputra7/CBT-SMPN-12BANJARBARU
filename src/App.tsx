@@ -43,7 +43,8 @@ import {
   loadPersistedStudentSession,
   savePersistedStudentSession,
   clearActiveExamFromPersistedStudentSession,
-  clearPersistedStudentSession
+  clearPersistedStudentSession,
+  clearExamIntegrityAgreement
 } from './utils/dataSync';
 import { 
   fetchServerData, 
@@ -1322,6 +1323,9 @@ export default function App() {
     sessionsRef.current = updated;
     setSessions(updated);
     saveToStorage(STORAGE_KEYS.SESSIONS, updated);
+    if (targetSess?.nis) {
+      clearExamIntegrityAgreement(targetSess.nis, targetSess.examId);
+    }
     syncServerUpdates({ sessions: updated }).then(syncMetaFromClientPush);
     if (isSupabaseConfigured && touchedSessions.length > 0) {
       void syncMultipleSessionsWithDetails(touchedSessions).then(res => {
@@ -1383,6 +1387,13 @@ export default function App() {
     sessionsRef.current = updated;
     setSessions(updated);
     saveToStorage(STORAGE_KEYS.SESSIONS, updated);
+    if (!targetClassId || targetClassId === 'all') {
+      clearExamIntegrityAgreement();
+    } else {
+      touchedSessions.forEach(s => {
+        if (s.nis) clearExamIntegrityAgreement(s.nis, s.examId);
+      });
+    }
     syncServerUpdates({ sessions: updated }).then(syncMetaFromClientPush);
     if (isSupabaseConfigured && touchedSessions.length > 0) {
       void syncMultipleSessionsWithDetails(touchedSessions).then(res => {
@@ -2400,7 +2411,7 @@ export default function App() {
                     onClick={() => setActiveSection('panduan')}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors cursor-pointer"
                   >
-                    <span>Panduan SEB & Kiosk</span>
+                    <span>Panduan &amp; SOP</span>
                   </button>
                   <button
                     onClick={handleRestoreFactoryData}
@@ -2434,6 +2445,7 @@ export default function App() {
             activeSessions={activeSessionsMap}
             sessions={sessions}
             schoolSetting={schoolSetting}
+            onOpenGuide={() => setActiveSection('panduan')}
           />
         )}
 

@@ -5,18 +5,24 @@ import {
   Server, 
   HardDriveDownload, 
   Lock, 
-  FileCode, 
   Check, 
   Copy,
   Terminal,
-  ExternalLink,
   Database,
-  Cloud,
-  Sparkles
+  Sparkles,
+  BookOpen,
+  ClipboardCheck,
+  ShieldAlert,
+  Ban,
+  Timer,
+  LogOut,
+  Wifi,
+  CheckCircle2,
+  AlertTriangle
 } from 'lucide-react';
 
 export const SecurityAndDeployGuide: React.FC = () => {
-  const [activeSubTab, setActiveSubTab] = useState<'vercel' | 'seb' | 'android' | 'vps' | 'backup'>('vercel');
+  const [activeSubTab, setActiveSubTab] = useState<'sop' | 'vercel' | 'seb' | 'android' | 'vps' | 'backup'>('sop');
   const [vercelActiveCode, setVercelActiveCode] = useState<'data' | 'session' | 'init' | 'adapter' | 'env'>('data');
   const [copiedScript, setCopiedScript] = useState<string | null>(null);
 
@@ -269,64 +275,335 @@ KV_REST_API_TOKEN="AXXXAAIncDEwNzIz..."
 KV_REST_API_READ_ONLY_TOKEN="AXXXAAIncDEwNzIz..."`;
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs space-y-6">
+    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-xs space-y-6">
       <div className="pb-4 border-b border-slate-100">
-        <h3 className="text-lg font-bold text-slate-900">
-          Panduan Teknis, Safe Exam Browser (SEB) & Deployment
-        </h3>
-        <p className="text-xs text-slate-500 mt-0.5">
-          Petunjuk API Route Next.js Vercel Postgres/KV, integrasi ujian aman, wrapping Android Kiosk, dan deploy VPS.
+        <p className="text-xs font-medium text-blue-700">
+          SMP Negeri 12 Banjarbaru · Dokumen Resmi CBT
+        </p>
+        <h2 className="text-lg sm:text-xl font-bold text-slate-900 mt-0.5">
+          Panduan &amp; SOP Ujian Berbasis Komputer (CBT)
+        </h2>
+        <p className="text-xs sm:text-sm text-slate-500 mt-1">
+          Tata cara lengkap pelaksanaan ujian peserta, ketentuan pelanggaran &amp; sanksi anti-kecurangan, serta panduan teknis SEB, Android Kiosk, dan deployment.
         </p>
       </div>
 
       {/* Navigation Sub-Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
         <button
+          onClick={() => setActiveSubTab('sop')}
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            activeSubTab === 'sop' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+          <span>Tata Cara &amp; SOP Ujian</span>
+        </button>
+        <button
           onClick={() => setActiveSubTab('vercel')}
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             activeSubTab === 'vercel' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <Database className="w-3.5 h-3.5 text-blue-600" />
-          <span>Vercel Postgres & KV (Next.js)</span>
+          <Database className="w-3.5 h-3.5" />
+          <span>Vercel Postgres &amp; KV</span>
         </button>
         <button
           onClick={() => setActiveSubTab('seb')}
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             activeSubTab === 'seb' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
           <Lock className="w-3.5 h-3.5" />
-          Safe Exam Browser (SEB)
+          <span>Safe Exam Browser (SEB)</span>
         </button>
         <button
           onClick={() => setActiveSubTab('android')}
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-            activeSubTab === 'android' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            activeSubTab === 'android' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
           <Smartphone className="w-3.5 h-3.5" />
-          Android Kiosk
+          <span>Android Kiosk</span>
         </button>
         <button
           onClick={() => setActiveSubTab('vps')}
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-            activeSubTab === 'vps' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            activeSubTab === 'vps' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
           <Server className="w-3.5 h-3.5" />
-          Deploy Hosting / VPS
+          <span>Deploy Hosting / VPS</span>
         </button>
         <button
           onClick={() => setActiveSubTab('backup')}
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-            activeSubTab === 'backup' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            activeSubTab === 'backup' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
           <HardDriveDownload className="w-3.5 h-3.5" />
-          Backup & Restore
+          <span>Backup &amp; Restore</span>
         </button>
       </div>
+
+      {/* SUB-TAB SOP: TATA CARA & PERATURAN UJIAN CBT SMPN 12 BANJARBARU */}
+      {activeSubTab === 'sop' && (
+        <div className="space-y-8">
+          {/* Official Document Header */}
+          <div className="p-5 sm:p-6 bg-slate-900 text-white rounded-xl space-y-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-blue-200">
+              <span>SOP Resmi Pelaksanaan Ujian</span>
+              <span aria-hidden="true">·</span>
+              <span>Tahun Ajaran 2026/2027</span>
+              <span aria-hidden="true">·</span>
+              <span>Berlaku untuk Kelas VII, VIII, dan IX</span>
+            </div>
+            <h3 className="text-lg sm:text-xl font-bold text-white leading-snug">
+              Tata Cara dan Peraturan Ujian Berbasis Komputer (CBT) SMP Negeri 12 Banjarbaru
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-3xl">
+              Seluruh peserta ujian wajib membaca, memahami, dan mematuhi pedoman operasional berikut demi kelancaran, kejujuran, serta validitas hasil penilaian Ujian Akhir Semester.
+            </p>
+          </div>
+
+          {/* SECTION 1: PERSIAPAN SEBELUM UJIAN */}
+          <section className="space-y-3.5">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-slate-200">
+              <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
+                <ClipboardCheck className="w-4 h-4 text-blue-700" />
+              </div>
+              <div>
+                <h4 className="text-sm sm:text-base font-bold text-slate-900">
+                  1. Persiapan Sebelum Ujian
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Hal-hal wajib yang harus dipastikan peserta minimal 15 menit sebelum jadwal dimulai
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {[
+                {
+                  title: 'Kesiapan Perangkat & Daya Baterai',
+                  body: 'Gunakan HP (Android/iOS) atau Laptop dalam kondisi baik dengan baterai minimal 50% (atau tersambung pengisi daya). Tutup seluruh aplikasi latar belakang yang tidak diperlukan.'
+                },
+                {
+                  title: 'Browser Resmi & Koneksi Stabil',
+                  body: 'Buka aplikasi CBT menggunakan browser versi terbaru (Google Chrome, Safari, atau Microsoft Edge) dan pastikan koneksi internet Wi-Fi sekolah atau paket data aktif serta stabil.'
+                },
+                {
+                  title: 'Aktifkan Mode Jangan Ganggu (Do Not Disturb)',
+                  body: 'Matikan notifikasi melayang (WhatsApp, panggilan, pop-up aplikasi) sebelum ujian dimulai agar tidak tanpa sengaja memicu deteksi jendela mengambang (Floating Window).'
+                },
+                {
+                  title: 'Kartu Peserta, NIS, & Token Ruang',
+                  body: 'Siapkan Nomor Induk Siswa (NIS), kartu peserta resmi, dan perhatikan Token Dinamis 6-digit yang diumumkan Pengawas Ruang di papan tulis.'
+                }
+              ].map((item, idx) => (
+                <div
+                  key={item.title}
+                  className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5"
+                >
+                  <h5 className="text-xs sm:text-sm font-bold text-slate-900">
+                    <span className="font-mono text-blue-700 mr-1.5 tabular-nums">1.{idx + 1}</span>
+                    {item.title}
+                  </h5>
+                  <p className="text-xs text-slate-600 leading-relaxed">{item.body}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* SECTION 2: TATA CARA PELAKSANAAN UJIAN */}
+          <section className="space-y-3.5">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-slate-200">
+              <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+              </div>
+              <div>
+                <h4 className="text-sm sm:text-base font-bold text-slate-900">
+                  2. Tata Cara Pelaksanaan Ujian
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Alur pengerjaan dari login peserta hingga pengumpulan lembar jawaban
+                </p>
+              </div>
+            </div>
+
+            <ol className="space-y-2.5">
+              {[
+                {
+                  step: '01',
+                  title: 'Masuk Portal Peserta (Login)',
+                  detail:
+                    'Pilih tab Siswa pada halaman Masuk Portal, masukkan NIS sesuai data resmi SMP Negeri 12 Banjarbaru dan Token Ujian aktif dari Pengawas Ruang.'
+                },
+                {
+                  step: '02',
+                  title: 'Pilih Jadwal Mata Pelajaran Aktif',
+                  detail:
+                    'Periksa identitas diri (Nama, NIS, Kelas) lalu pilih mata pelajaran yang berstatus Aktif / Tersedia sesuai jadwal hari pelaksanaan. Soal otomatis disesuaikan dengan tingkat kelas masing-masing (VII, VIII, atau IX).'
+                },
+                {
+                  step: '03',
+                  title: 'Baca & Setujui Pakta Integritas Siswa',
+                  detail:
+                    'Sebelum masuk layar soal untuk pertama kali, baca seluruh ketentuan pada jendela Tata Cara & Peraturan Ujian, centang kotak persetujuan pakta integritas, lalu tekan tombol Mulai Kerjakan Ujian.'
+                },
+                {
+                  step: '04',
+                  title: 'Kerjakan Soal dengan Teliti & Simpan Otomatis',
+                  detail:
+                    'Pengerjaan berlangsung dalam mode layar penuh (Fullscreen). Jawab seluruh bentuk soal (Pilihan Ganda, PG Kompleks, Benar/Salah, Menjodohkan, dan Uraian). Gunakan panel Nomor Soal dan penanda Ragu-ragu untuk memeriksa soal yang belum dijawab. Seluruh jawaban tersimpan otomatis ke server.'
+                },
+                {
+                  step: '05',
+                  title: 'Pengumpulan Jawaban & Prosedur Kendala Koneksi',
+                  detail:
+                    'Setelah yakin seluruh soal terisi, pastikan koneksi internet aktif lalu tekan tombol Selesai / Kumpulkan dan konfirmasi pengiriman. Jika sinyal terputus sesaat saat mengirim, JANGAN tutup browser—tunggu koneksi pulih lalu tekan tombol Coba Kirim Lagi.'
+                }
+              ].map(item => (
+                <li
+                  key={item.step}
+                  className="p-4 bg-white border border-slate-200 rounded-xl flex items-start gap-3.5"
+                >
+                  <span className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 text-xs font-mono font-bold text-slate-700 flex items-center justify-center shrink-0 tabular-nums">
+                    {item.step}
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <h5 className="text-xs sm:text-sm font-bold text-slate-900">{item.title}</h5>
+                    <p className="text-xs text-slate-600 leading-relaxed">{item.detail}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
+
+          {/* SECTION 3: KETENTUAN PELANGGARAN & SANKSI SISTEM */}
+          <section className="space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-slate-200">
+              <div className="w-8 h-8 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-4 h-4 text-rose-700" />
+              </div>
+              <div>
+                <h4 className="text-sm sm:text-base font-bold text-slate-900">
+                  3. Ketentuan Pelanggaran &amp; Sanksi Sistem Anti-Kecurangan
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Seluruh pelanggaran terekam otomatis secara real-time di log pengawas dan basis data Supabase
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              {[
+                {
+                  icon: Ban,
+                  tone: 'bg-rose-50 text-rose-700 border-rose-200',
+                  title: 'Larangan Jendela Mengambang, Split Screen, & Aplikasi Lain',
+                  desc: 'Peserta dilarang keras membuka Google, tab browser lain, aplikasi chat, jendela mengambang (Floating Window / Pop-up View), atau layar terbelah (Split Screen) selama pengerjaan soal maupun saat berada pada layar masa tunggu sanksi.'
+                },
+                {
+                  icon: Smartphone,
+                  tone: 'bg-amber-50 text-amber-700 border-amber-200',
+                  title: 'Toleransi Layar HP Mati / Terkunci Otomatis (Maksimal 3 Menit)',
+                  desc: 'Apabila layar HP mati otomatis atau tombol daya tertekan tidak sengaja dan menyala kembali dalam waktu ≤ 3 menit (180 detik), sistem membatalkan pencatatan pelanggaran. Jika layar mati atau keluar dari halaman lebih dari 3 menit, sistem otomatis mencatatnya sebagai 1x pelanggaran.'
+                },
+                {
+                  icon: Timer,
+                  tone: 'bg-orange-50 text-orange-700 border-orange-200',
+                  title: 'Batas 3x Pelanggaran, Penguncian Akun, & Masa Tunggu Bertingkat',
+                  desc: 'Mencapai 3x pelanggaran akan mengunci layar ujian peserta secara otomatis. Peserta wajib melapor kepada Pengawas/Operator untuk pembukaan kunci. Setelah kunci dibuka, berlaku layar masa tunggu bertingkat yang tetap memotong sisa waktu ujian: 1 menit pada kunci ke-1, 3 menit pada kunci ke-2, 5 menit pada kunci ke-3, 7 menit pada kunci ke-4, dan kelipatan ganjil berikutnya.'
+                },
+                {
+                  icon: LogOut,
+                  tone: 'bg-rose-50 text-rose-700 border-rose-200',
+                  title: 'Larangan Keluar Akun (Logout) Sebelum Mengumpulkan Ujian',
+                  desc: 'Peserta dilarang menekan tombol Keluar / Logout saat ujian masih berlangsung sebelum menekan Kumpulkan. Sistem menerapkan sanksi logout paksa bertingkat: Logout ke-1 dikenakan masa tunggu 5 menit (atau 7 menit jika dilakukan saat masa tunggu), Logout ke-2 dikenakan masa tunggu 7 menit, dan Logout ke-3 langsung memicu pengumpulan jawaban otomatis (Auto-Submit).'
+                },
+                {
+                  icon: Wifi,
+                  tone: 'bg-sky-50 text-sky-700 border-sky-200',
+                  title: 'Koneksi Terputus & Bantuan Pengawas Ruang',
+                  desc: 'Jika terjadi gangguan internet saat menekan Kumpulkan, jangan menutup browser atau menghapus riwayat. Tekan tombol Coba Kirim Lagi setelah jaringan kembali normal. Segera angkat tangan dan laporkan ke Pengawas Ruang apabila mengalami kendala teknis perangkat atau akun terkunci.'
+                }
+              ].map(rule => {
+                const IconComp = rule.icon;
+                return (
+                  <div
+                    key={rule.title}
+                    className="p-4 bg-white border border-slate-200 rounded-xl flex items-start gap-3.5"
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${rule.tone}`}
+                    >
+                      <IconComp className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <h5 className="text-xs sm:text-sm font-bold text-slate-900">{rule.title}</h5>
+                      <p className="text-xs text-slate-600 leading-relaxed">{rule.desc}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Ringkasan Tabel Sanksi Sistem */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <h5 className="text-xs sm:text-sm font-bold text-slate-900">
+                  Ringkasan Tabel Sanksi Otomatis Sistem CBT
+                </h5>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50/70 border-b border-slate-200 text-slate-600">
+                      <th className="py-2.5 px-4 font-semibold">Jenis Kejadian / Pelanggaran</th>
+                      <th className="py-2.5 px-4 font-semibold">Batas / Tahap</th>
+                      <th className="py-2.5 px-4 font-semibold">Tindakan &amp; Sanksi Sistem</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-slate-700">
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Layar HP mati / terkunci otomatis</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">≤ 3 menit</td>
+                      <td className="py-2.5 px-4 text-emerald-700 font-medium">Toleransi (tidak dihitung pelanggaran)</td>
+                    </tr>
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Layar HP mati / keluar halaman</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">&gt; 3 menit</td>
+                      <td className="py-2.5 px-4 text-amber-800 font-medium">Dicatat +1 pelanggaran ke log pengawas</td>
+                    </tr>
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Floating Window / Split Screen / pindah aplikasi</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">Setiap kejadian</td>
+                      <td className="py-2.5 px-4 text-rose-700 font-medium">Dicatat +1 pelanggaran (batas 3x terkunci otomatis)</td>
+                    </tr>
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Pembukaan kunci oleh Operator (setelah 3x pelanggaran)</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">Kunci ke-1 / ke-2 / ke-3 / dst.</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-900">Masa tunggu 1 mnt · 3 mnt · 5 mnt · 7 mnt (memotong waktu)</td>
+                    </tr>
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Keluar akun (Logout) saat ujian berlangsung</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">Logout ke-1 / ke-2</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-amber-900">Masa tunggu 5 menit (ke-1) · 7 menit (ke-2)</td>
+                    </tr>
+                    <tr>
+                      <td className="py-2.5 px-4 font-medium text-slate-900">Keluar akun (Logout) saat ujian berlangsung</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">Logout ke-3</td>
+                      <td className="py-2.5 px-4 text-rose-700 font-bold">Pengumpulan Jawaban Otomatis (Auto-Submit)</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* SUB-TAB 0: VERCEL POSTGRES & KV (NEXT.JS) */}
       {activeSubTab === 'vercel' && (

@@ -40,6 +40,7 @@ import {
 } from '../../types/cbt';
 import { MathTextRenderer, containsMathSyntax } from '../common/MathTextRenderer';
 import { ImageZoomModal } from '../common/ImageZoomModal';
+import { ExamRulesModal } from './ExamRulesModal';
 import { isQuestionMatchingClass, isExamMatchingStudentClass } from '../../utils/classGroups';
 import { fetchServerData } from '../../utils/apiSync';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
@@ -64,7 +65,9 @@ import {
   loadPersistedStudentSession,
   savePersistedStudentSession,
   clearActiveExamFromPersistedStudentSession,
-  flushSingleSessionToLocalStorage
+  flushSingleSessionToLocalStorage,
+  hasAcceptedExamIntegrity,
+  saveExamIntegrityAgreement
 } from '../../utils/dataSync';
 import { validateExamSchedule, formatDateIndo } from '../../utils/scheduleValidator';
 import { downloadExamCardsAsHtml } from '../../utils/cardDownloader';
@@ -208,6 +211,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       defaultSec;
   });
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
+  const [rulesModalExam, setRulesModalExam] = useState<ExamSchedule | null>(null);
+  const [isStartingFromModal, setIsStartingFromModal] = useState(false);
+  const [startGuardError, setStartGuardError] = useState<string | null>(null);
   const [zoomedImage, setZoomedImage] = useState<{ src: string; caption: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitRetryStatus, setSubmitRetryStatus] = useState<string | null>(null);
@@ -1572,43 +1578,92 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }
   };
 
-  const handleStartExam = async () => {
-    if (!scheduleCheck.canStart) {
-      alert(`Peringatan Akses: ${scheduleCheck.message}`);
+  const executeStartExam = async (targetExamOverride?: ExamSchedule) => {
+    const activeExam = targetExamOverride || exam;
+    const activeQuestionsCount = questionBank.questions.filter(
+      q => q.subjectId === activeExam.subjectId && isQuestionMatchingClass(q.classId, q.grade, student.classId)
+    ).length;
+
+    const liveScheduleCheck = validateExamSchedule(activeExam, new Date());
+    if (!liveScheduleCheck.canStart) {
+      setStartGuardError(`Peringatan Akses: ${liveScheduleCheck.message}`);
       return;
     }
-    if (questions.length === 0) {
-      alert(`Soal belum tersedia untuk Kelas ${student.className}. Silakan hubungi guru mapel atau operator.`);
+    if (activeQuestionsCount === 0) {
+      setStartGuardError(
+        `Soal belum tersedia untuk Kelas ${student.className}. Silakan hubungi guru mapel atau operator.`
+      );
       return;
     }
+
+    setStartGuardError(null);
     await enterFullscreen();
     setHasStarted(true);
     const latest = sessionRef.current;
+    const isSameExamSession = latest.examId === activeExam.id;
     const startSession: StudentExamSession = {
       ...latest,
-      examId: exam.id,
-      examTitle: exam.title,
-      status: latest.isLocked ? 'locked' : 'in_progress',
-      violationsCount: latest.violationsCount || 0,
-      isLocked: Boolean(latest.isLocked),
-      startedAt: latest.startedAt || new Date().toISOString(),
+      id: isSameExamSession ? latest.id : `${student.nis.trim()}_${activeExam.id.trim()}`,
+      examId: activeExam.id,
+      examTitle: activeExam.title,
+      status: isSameExamSession && latest.isLocked ? 'locked' : 'in_progress',
+      violationsCount: isSameExamSession ? latest.violationsCount || 0 : 0,
+      isLocked: isSameExamSession ? Boolean(latest.isLocked) : false,
+      startedAt: (isSameExamSession ? latest.startedAt : undefined) || new Date().toISOString(),
       isOnline: true,
       deviceSessionId: latest.deviceSessionId || getStudentSessionDeviceId(student.nis),
       deviceInfo: detectClientDeviceInfo(),
-      currentQuestionIndex,
+      currentQuestionIndex: isSameExamSession ? currentQuestionIndex : 0,
       lastHeartbeat: Date.now(),
-      timeRemainingSeconds: latest.timeRemainingSeconds || exam.durationMinutes * 60,
+      timeRemainingSeconds:
+        (isSameExamSession && latest.timeRemainingSeconds > 0
+          ? latest.timeRemainingSeconds
+          : activeExam.durationMinutes * 60),
       updatedAt: new Date().toISOString()
     };
     updateSessionWithSync(startSession, false);
     persistExamSnapshotLocally(startSession, true);
     if (isSupabaseConfigured) {
-      const syncRes = await syncSessionProgressWithDetails(startSession, questions.length);
+      const syncRes = await syncSessionProgressWithDetails(startSession, activeQuestionsCount);
       if (!syncRes.success && !syncRes.skipped && syncRes.error) {
         reportSyncError(`Gagal menyimpan status mulai ujian ke Supabase: ${syncRes.error}`);
       } else if (syncRes.success) {
         clearSyncError();
       }
+    }
+  };
+
+  const handleStartExam = async () => {
+    if (!scheduleCheck.canStart) {
+      setStartGuardError(`Peringatan Akses: ${scheduleCheck.message}`);
+      return;
+    }
+    if (questions.length === 0) {
+      setStartGuardError(
+        `Soal belum tersedia untuk Kelas ${student.className}. Silakan hubungi guru mapel atau operator.`
+      );
+      return;
+    }
+    setStartGuardError(null);
+
+    // Require Pakta Integritas modal before first start on this exam_id
+    if (session.status !== 'in_progress' && !hasAcceptedExamIntegrity(student.nis, exam.id)) {
+      setRulesModalExam(exam);
+      return;
+    }
+
+    await executeStartExam(exam);
+  };
+
+  const handleConfirmRulesAndStart = async () => {
+    const targetExam = rulesModalExam || exam;
+    setIsStartingFromModal(true);
+    try {
+      saveExamIntegrityAgreement(student.nis, targetExam.id);
+      setRulesModalExam(null);
+      await executeStartExam(targetExam);
+    } finally {
+      setIsStartingFromModal(false);
     }
   };
 
@@ -2510,8 +2565,19 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                       onClick={() => {
                         if (exIsDone || !onSelectExam) return;
                         setJustCompletedExamId(null);
+                        setStartGuardError(null);
                         onSelectExam(ex);
                         setCurrentQuestionIndex(exInProgress ? Math.max(0, exSession?.currentQuestionIndex || 0) : 0);
+                        // Show Pakta Integritas modal immediately when selecting an active unstarted exam for the first time
+                        if (
+                          exCheck.canStart &&
+                          count > 0 &&
+                          !exInProgress &&
+                          !exIsLocked &&
+                          !hasAcceptedExamIntegrity(student.nis, ex.id)
+                        ) {
+                          setRulesModalExam(ex);
+                        }
                       }}
                       className={`p-3 rounded-xl border text-left transition-all ${
                         exIsDone
@@ -2707,6 +2773,21 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         </div>
 
         <div className="space-y-2 pt-1">
+          {startGuardError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span className="flex-1 leading-relaxed font-medium">{startGuardError}</span>
+              <button
+                type="button"
+                onClick={() => setStartGuardError(null)}
+                className="p-0.5 text-rose-500 hover:text-rose-800 rounded cursor-pointer"
+                aria-label="Tutup pesan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {isSessionCompleted(session.status) ? (
             <div className="space-y-2">
               {((session.logoutCount || 0) >= 3 || session.lockReason?.includes('3x keluar akun')) ? (
@@ -2781,6 +2862,26 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 </p>
               )}
             </div>
+          )}
+
+          {/* Pakta Integritas & Peraturan Ujian Modal */}
+          {rulesModalExam && (
+            <ExamRulesModal
+              isOpen={Boolean(rulesModalExam)}
+              student={student}
+              exam={rulesModalExam}
+              questionCount={
+                questionBank.questions.filter(
+                  q =>
+                    q.subjectId === rulesModalExam.subjectId &&
+                    isQuestionMatchingClass(q.classId, q.grade, student.classId)
+                ).length
+              }
+              schoolSetting={schoolSetting}
+              isStarting={isStartingFromModal}
+              onCancel={() => setRulesModalExam(null)}
+              onConfirmStart={() => void handleConfirmRulesAndStart()}
+            />
           )}
 
           <button

@@ -13,7 +13,8 @@ export const STORAGE_KEYS = {
   SESSIONS: `${STORAGE_KEY_PREFIX}SESSIONS`,
   SETTING: `${STORAGE_KEY_PREFIX}SETTING`,
   LOGS: `${STORAGE_KEY_PREFIX}LOGS`,
-  ACTIVE_STUDENT_AUTH: `${STORAGE_KEY_PREFIX}ACTIVE_STUDENT_AUTH`
+  ACTIVE_STUDENT_AUTH: `${STORAGE_KEY_PREFIX}ACTIVE_STUDENT_AUTH`,
+  EXAM_INTEGRITY_AGREEMENTS: `${STORAGE_KEY_PREFIX}EXAM_INTEGRITY_AGREEMENTS`
 };
 
 export interface PersistedStudentSession {
@@ -170,6 +171,66 @@ export function clearPersistedStudentSession(): void {
     sessionStorage.removeItem(STORAGE_KEYS.ACTIVE_STUDENT_AUTH);
   } catch (e) {
     console.warn('Gagal menghapus sesi aktif siswa:', e);
+  }
+}
+
+const buildIntegrityKey = (studentNis: string, examId: string): string =>
+  `${studentNis.trim()}__${examId.trim()}`;
+
+/**
+ * Checks whether a student has already accepted the Pakta Integritas / Exam Rules modal
+ * for a specific exam_id in localStorage (prevents repetitive popups on accidental refresh).
+ */
+export function hasAcceptedExamIntegrity(studentNis: string, examId: string): boolean {
+  if (!studentNis || !examId) return false;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS);
+    if (!raw) return false;
+    const map = JSON.parse(raw) as Record<string, number>;
+    return Boolean(map && typeof map[buildIntegrityKey(studentNis, examId)] === 'number');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists Pakta Integritas / Exam Rules consent per (student_nis, exam_id) in localStorage.
+ */
+export function saveExamIntegrityAgreement(studentNis: string, examId: string): void {
+  if (!studentNis || !examId) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS);
+    const map: Record<string, number> = raw ? JSON.parse(raw) : {};
+    map[buildIntegrityKey(studentNis, examId)] = Date.now();
+    localStorage.setItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS, JSON.stringify(map));
+  } catch (e) {
+    console.warn('Gagal menyimpan persetujuan pakta integritas:', e);
+  }
+}
+
+/**
+ * Clears Pakta Integritas consent (for a specific student+exam on Operator reset, or all on batch reset).
+ */
+export function clearExamIntegrityAgreement(studentNis?: string, examId?: string): void {
+  try {
+    if (!studentNis) {
+      localStorage.removeItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS);
+      return;
+    }
+    const raw = localStorage.getItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS);
+    if (!raw) return;
+    const map: Record<string, number> = JSON.parse(raw);
+    if (examId) {
+      delete map[buildIntegrityKey(studentNis, examId)];
+    } else {
+      const prefix = `${studentNis.trim()}__`;
+      Object.keys(map).forEach(k => {
+        if (k.startsWith(prefix)) delete map[k];
+      });
+    }
+    localStorage.setItem(STORAGE_KEYS.EXAM_INTEGRITY_AGREEMENTS, JSON.stringify(map));
+  } catch (e) {
+    console.warn('Gagal menghapus persetujuan pakta integritas:', e);
   }
 }
 

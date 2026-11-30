@@ -12,7 +12,8 @@ import {
   School,
   ArrowRight,
   Copy,
-  Check
+  Check,
+  BookOpen
 } from 'lucide-react';
 import { UserRole, UserAccount, Student, SchoolSetting, StudentExamSession } from '../../types/cbt';
 import { generateDynamicToken, verifyDynamicToken } from '../../utils/tokenGenerator';
@@ -30,6 +31,7 @@ interface LoginModalProps {
   activeSessions: Record<string, boolean>; // studentId -> hasActiveSession (legacy fallback)
   sessions?: StudentExamSession[]; // Full sessions for NIS/deviceSessionId validation
   schoolSetting?: SchoolSetting;
+  onOpenGuide?: () => void;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -39,7 +41,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   operator,
   activeSessions,
   sessions = [],
-  schoolSetting
+  schoolSetting,
+  onOpenGuide
 }) => {
   const [role, setRole] = useState<UserRole>('siswa');
 
@@ -489,6 +492,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               Operator (Admin)
             </button>
           </div>
+
+          {onOpenGuide && (
+            <button
+              type="button"
+              onClick={onOpenGuide}
+              className="mt-3 w-full py-2.5 px-3 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Baca Panduan &amp; SOP Tata Cara Ujian CBT</span>
+            </button>
+          )}
         </div>
       </div>
     </div>
