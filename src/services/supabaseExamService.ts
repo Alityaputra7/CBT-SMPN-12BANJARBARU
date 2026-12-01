@@ -2649,7 +2649,7 @@ export function mapQuestionToSupabaseRow(q: Question): SupabaseQuestionRow {
     correct_answers_json: q.correctAnswers || null,
     correct_answer_text: q.correctAnswerText ?? null,
     essay_rubric: q.essayRubric ?? null,
-    points: Number(q.points) || 5,
+    points: Number.isFinite(Number(q.points)) ? Math.max(0, Math.round(Number(q.points) * 100) / 100) : 5,
     difficulty: q.difficulty || 'sedang',
     updated_at: new Date().toISOString(),
   };
@@ -2694,7 +2694,7 @@ export function mapSupabaseRowToQuestion(row: SupabaseQuestionRow): Question {
     correctAnswers: Array.isArray(correctAnswers) ? correctAnswers : undefined,
     correctAnswerText: row.correct_answer_text ?? undefined,
     essayRubric: row.essay_rubric ?? undefined,
-    points: Number(row.points) || 5,
+    points: Number.isFinite(Number(row.points)) ? Math.max(0, Math.round(Number(row.points) * 100) / 100) : 5,
     difficulty: (row.difficulty as Question['difficulty']) || 'sedang',
   };
 }

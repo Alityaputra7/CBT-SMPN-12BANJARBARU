@@ -214,7 +214,8 @@ export const INITIAL_QUESTION_BANK: QuestionBank = {
   teacherId: 'guru-3',
   teacherName: 'Legiyo, S.Pd.',
   totalQuestions: OFFICIAL_QUESTION_LIST.length,
-  questions: OFFICIAL_QUESTION_LIST
+  questions: OFFICIAL_QUESTION_LIST,
+  weightSchemaVersion: 2
 };
 
 export const INITIAL_EXAMS: ExamSchedule[] = OFFICIAL_EXAM_SCHEDULES;
@@ -912,8 +913,9 @@ export function reconcileOfficialInfPrakaryaBanks(
 }
 
 /**
- * Ensures every Subject × Class package in a loaded questionBank strictly follows
- * the automatic proportional weighting rule (100 objective-only, or 80 objective + 20 essay = 100).
+ * One-time initial migration for legacy banks (before weightSchemaVersion 2) that still had
+ * flat 5-point questions summing to 150–200. Once migrated (weightSchemaVersion >= 2),
+ * NEVER overwrites manual custom scores configured by Guru or Operator.
  */
 export function reconcileWeightedQuestionBank(
   loadedBank?: QuestionBank | null
@@ -921,8 +923,16 @@ export function reconcileWeightedQuestionBank(
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
 
-  if (!doesBankNeedWeightNormalization(safeBank.questions)) {
+  // Already migrated — preserve all manual/custom teacher points untouched!
+  if ((safeBank.weightSchemaVersion ?? 0) >= 2) {
     return { questionBank: safeBank, migrated: false };
+  }
+
+  if (!doesBankNeedWeightNormalization(safeBank.questions)) {
+    return {
+      questionBank: { ...safeBank, weightSchemaVersion: 2 },
+      migrated: true
+    };
   }
 
   const normalizedQuestions = recalculateAllQuestionWeights(safeBank.questions);
@@ -930,7 +940,8 @@ export function reconcileWeightedQuestionBank(
     questionBank: {
       ...safeBank,
       totalQuestions: normalizedQuestions.length,
-      questions: normalizedQuestions
+      questions: normalizedQuestions,
+      weightSchemaVersion: 2
     },
     migrated: true
   };

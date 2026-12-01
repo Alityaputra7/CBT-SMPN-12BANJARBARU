@@ -1,4 +1,10 @@
-import { ExamSchedule, Question, StudentExamSession } from '../types/cbt';
+import {
+  ExamSchedule,
+  PackageScoringMode,
+  Question,
+  QuestionBank,
+  StudentExamSession
+} from '../types/cbt';
 import { isQuestionMatchingClass } from './classGroups';
 
 export const OBJECTIVE_ONLY_TARGET_POINTS = 100;
@@ -27,7 +33,7 @@ export function isEssayQuestion(q: Pick<Question, 'type'> | null | undefined): b
 }
 
 /**
- * Difficulty weighting ratio:
+ * Difficulty weighting ratio (used when running optional Automatic 100 / 80+20 recalculation):
  * - Mudah  = 1
  * - Sedang = 1.5
  * - Sulit / Sukar = 2
@@ -69,6 +75,42 @@ export function getQuestionPackageKey(
   return `${subjectKey}::${gradeBucket}`;
 }
 
+export function buildPackageKeyFromFilter(subjectId?: string, classId?: string): string {
+  const sub = (subjectId && subjectId !== 'all' ? subjectId : 'sbj-mat').trim();
+  const gr = normalizeQuestionGradeBucket(classId, undefined);
+  return `${sub}::${gr}`;
+}
+
+/**
+ * Returns the scoring mode for a specific Subject × Class package.
+ * Defaults to 'manual' so manual edits are NEVER overwritten unless the teacher explicitly
+ * enables 'auto' mode for that package or clicks the optional recalculation button.
+ */
+export function getPackageScoringMode(
+  bank: Pick<QuestionBank, 'packageScoringModes'> | null | undefined,
+  subjectId?: string,
+  classId?: string
+): PackageScoringMode {
+  if (!bank?.packageScoringModes) return 'manual';
+  const key = buildPackageKeyFromFilter(subjectId, classId);
+  return bank.packageScoringModes[key] === 'auto' ? 'auto' : 'manual';
+}
+
+export function withPackageScoringMode(
+  bank: QuestionBank,
+  packageKey: string,
+  mode: PackageScoringMode
+): QuestionBank {
+  return {
+    ...bank,
+    weightSchemaVersion: 2,
+    packageScoringModes: {
+      ...(bank.packageScoringModes || {}),
+      [packageKey]: mode
+    }
+  };
+}
+
 /**
  * Distributes `targetTotal` points across `questions` proportionally to each question's
  * difficulty ratio (`Mudah=1`, `Sedang=1.5`, `Sukar/Sulit=2`) to 2 decimal places,
@@ -87,7 +129,7 @@ export function distributePointsProportionally(
 
   if (totalRatio <= 0) {
     const equalBase = Math.floor(targetCents / questions.length);
-    let remainder = targetCents - equalBase * questions.length;
+    const remainder = targetCents - equalBase * questions.length;
     questions.forEach((q, idx) => {
       const bonus = idx >= questions.length - remainder ? 1 : 0;
       result.set(q.id, roundScore2((equalBase + bonus) / 100));
@@ -108,7 +150,7 @@ export function distributePointsProportionally(
   });
 
   const baseSum = rawEntries.reduce((acc, entry) => acc + entry.baseCents, 0);
-  let remainingCents = targetCents - baseSum;
+  const remainingCents = targetCents - baseSum;
 
   // Largest-remainder distribution (deterministic tie-break toward later items)
   const sortedForBonus = [...rawEntries].sort((a, b) => {
@@ -215,8 +257,9 @@ export function recalculateAllQuestionWeights(
 }
 
 /**
- * Checks whether any Subject × Class package in `questions` deviates from its exact
- * proportional target weights (e.g., legacy `points: 5` totaling 150/175/200 instead of 100).
+ * Checks whether a legacy un-migrated question bank still has raw flat `points: 5`
+ * on large packages (e.g. 30-40 questions totaling 150-200 instead of 100).
+ * Used ONLY for one-time initial schema migration when `weightSchemaVersion` is absent.
  */
 export function doesBankNeedWeightNormalization(questions: Question[]): boolean {
   if (!Array.isArray(questions) || questions.length === 0) return false;
@@ -252,14 +295,6 @@ export function doesBankNeedWeightNormalization(questions: Question[]): boolean 
     if (Math.abs(actualObj - expectedObj) > 0.01 || Math.abs(actualEssay - expectedEssay) > 0.01) {
       return true;
     }
-
-    // Also verify proportional weights match difficulty ratios
-    const expectedWeighted = recalculatePackageWeights(group);
-    for (let i = 0; i < group.length; i++) {
-      if (Math.abs(roundScore2(group[i].points) - expectedWeighted[i].points) > 0.01) {
-        return true;
-      }
-    }
   }
 
   return false;
@@ -275,6 +310,7 @@ export interface PackageBreakdownItem {
   essayTotalPoints: number;
   grandTotalPoints: number;
   hasEssay: boolean;
+  isExact100: boolean;
   isNormalized: boolean;
 }
 
@@ -287,14 +323,15 @@ export interface PackageWeightSummary {
   grandTotalPoints: number;
   hasEssay: boolean;
   packageCount: number;
+  isExact100: boolean;
   isAllNormalized: boolean;
   packages: PackageBreakdownItem[];
   summaryText: string;
 }
 
 /**
- * Computes a clear, UI-ready weight composition summary for a filtered question list
- * (used in Bank Soal headers for both Guru and Operator dashboards).
+ * Computes a real-time score accumulation summary based on the ACTUAL `points` configured
+ * on each question in the filtered view (for both Manual and Automatic modes).
  */
 export function getPackageWeightSummary(questions: Question[]): PackageWeightSummary {
   const safeQs = Array.isArray(questions) ? questions : [];
@@ -315,6 +352,7 @@ export function getPackageWeightSummary(questions: Question[]): PackageWeightSum
     const essPts = roundScore2(essQs.reduce((acc, q) => acc + (Number(q.points) || 0), 0));
     const grandPts = roundScore2(objPts + essPts);
     const hasEssay = essQs.length > 0;
+    const isExact100 = Math.abs(grandPts - 100) <= 0.01;
     const expectedObj = objQs.length > 0 ? (hasEssay ? 80 : 100) : 0;
     const expectedEss = hasEssay ? (objQs.length > 0 ? 20 : 100) : 0;
     const isNormalized =
@@ -330,6 +368,7 @@ export function getPackageWeightSummary(questions: Question[]): PackageWeightSum
       essayTotalPoints: essPts,
       grandTotalPoints: grandPts,
       hasEssay,
+      isExact100,
       isNormalized
     });
   });
@@ -345,25 +384,22 @@ export function getPackageWeightSummary(questions: Question[]): PackageWeightSum
   const grandTotalPoints = roundScore2(objectiveTotalPoints + essayTotalPoints);
   const hasEssay = essayQs.length > 0;
   const packageCount = packages.length;
-  const isAllNormalized = packages.every(p => p.isNormalized);
+  const isExact100 = packageCount > 0 && packages.every(p => p.isExact100);
+  const isAllNormalized = packageCount > 0 && packages.every(p => p.isNormalized);
 
   let summaryText = 'Belum ada butir soal pada paket ini.';
   if (safeQs.length > 0) {
     if (packageCount === 1) {
       if (hasEssay && objectiveQs.length > 0) {
-        summaryText = `Total: ${objectiveQs.length} Soal PG/Objektif (Total Bobot: ${formatPointsDisplay(objectiveTotalPoints)} Poin) + ${essayQs.length} Soal Esai (Total Bobot: ${formatPointsDisplay(essayTotalPoints)} Poin) = ${formatPointsDisplay(grandTotalPoints)} Poin`;
+        summaryText = `Total: ${objectiveQs.length} Soal PG/Objektif (${formatPointsDisplay(objectiveTotalPoints)} Poin) + ${essayQs.length} Soal Esai (${formatPointsDisplay(essayTotalPoints)} Poin) = ${formatPointsDisplay(grandTotalPoints)} Poin`;
       } else if (hasEssay && objectiveQs.length === 0) {
         summaryText = `Total: ${essayQs.length} Soal Esai/Uraian (Total Bobot: ${formatPointsDisplay(essayTotalPoints)} Poin)`;
       } else {
         summaryText = `Total: ${objectiveQs.length} Soal PG/Objektif (Total Bobot: ${formatPointsDisplay(objectiveTotalPoints)} Poin)`;
       }
     } else {
-      const avgPerPkg = roundScore2(grandTotalPoints / packageCount);
-      if (hasEssay) {
-        summaryText = `Total: ${objectiveQs.length} Soal PG/Objektif + ${essayQs.length} Soal Esai pada ${packageCount} Paket Mapel/Kelas (Rata-rata ${formatPointsDisplay(avgPerPkg)} Poin/Paket)`;
-      } else {
-        summaryText = `Total: ${objectiveQs.length} Soal PG/Objektif pada ${packageCount} Paket Mapel/Kelas (${formatPointsDisplay(avgPerPkg)} Poin/Paket)`;
-      }
+      const exactCount = packages.filter(p => p.isExact100).length;
+      summaryText = `Menampilkan ${safeQs.length} Soal pada ${packageCount} Paket Mapel/Kelas (${exactCount}/${packageCount} paket tepat 100 Poin)`;
     }
   }
 
@@ -376,6 +412,7 @@ export function getPackageWeightSummary(questions: Question[]): PackageWeightSum
     grandTotalPoints,
     hasEssay,
     packageCount,
+    isExact100,
     isAllNormalized,
     packages,
     summaryText
@@ -383,8 +420,8 @@ export function getPackageWeightSummary(questions: Question[]): PackageWeightSum
 }
 
 /**
- * Estimates the automatic weight a single new/edited question will receive inside its
- * target Subject × Class package (used for live informational preview in QuestionEditorModal).
+ * Estimates the automatic weight a single new/edited question would receive if Auto mode
+ * (100 / 80+20) were applied — provided purely as an optional suggestion in QuestionEditorModal.
  */
 export function estimateQuestionWeightInPackage(
   existingQuestions: Question[],
@@ -447,44 +484,47 @@ export function estimateQuestionWeightInPackage(
 }
 
 /**
- * Computes exact objective score from a package's weighted questions (automatically
- * normalizing package weights defensively if stale un-normalized points were passed).
+ * Computes exam scores PURELY from the actual `points` configured on each question in the package
+ * (respecting both Manual custom weights per number and Automatic 100 / 80+20 weights without ever
+ * overwriting teacher-configured points).
  */
 export function computeWeightedScore(
   questions: Question[],
   answers: StudentExamSession['answers'],
   essayScore = 0
-): { scorePg: number; scoreEssay: number; finalScore: number; hasEssay: boolean } {
+): {
+  scorePg: number;
+  scoreEssay: number;
+  finalScore: number;
+  hasEssay: boolean;
+  maxScorePg: number;
+  maxScoreEssay: number;
+  maxTotalScore: number;
+} {
   if (!Array.isArray(questions) || questions.length === 0) {
-    const safeEssay = roundScore2(Math.max(0, Math.min(100, Number(essayScore) || 0)));
+    const safeEssay = roundScore2(Math.max(0, Number(essayScore) || 0));
     return {
       scorePg: 0,
       scoreEssay: safeEssay,
       finalScore: safeEssay,
-      hasEssay: false
+      hasEssay: false,
+      maxScorePg: 0,
+      maxScoreEssay: 0,
+      maxTotalScore: 100
     };
   }
 
-  // Ensure package weights follow the exact 100 / (80+20) rule defensively
-  const normalizedQuestions = doesBankNeedWeightNormalization(questions)
-    ? recalculatePackageWeights(questions)
-    : questions;
-
-  const objectiveQs = normalizedQuestions.filter(q => !isEssayQuestion(q));
-  const essayQs = normalizedQuestions.filter(q => isEssayQuestion(q));
+  const objectiveQs = questions.filter(q => !isEssayQuestion(q));
+  const essayQs = questions.filter(q => isEssayQuestion(q));
   const hasEssay = essayQs.length > 0;
-  const hasObjective = objectiveQs.length > 0;
 
-  const maxObjectiveScore = hasObjective
-    ? hasEssay
-      ? MIXED_OBJECTIVE_TARGET_POINTS
-      : OBJECTIVE_ONLY_TARGET_POINTS
-    : 0;
-  const maxEssayScore = hasEssay
-    ? hasObjective
-      ? MIXED_ESSAY_TARGET_POINTS
-      : OBJECTIVE_ONLY_TARGET_POINTS
-    : 0;
+  const maxScorePg = roundScore2(
+    objectiveQs.reduce((acc, q) => acc + Math.max(0, Number(q.points) || 0), 0)
+  );
+  const maxScoreEssay = roundScore2(
+    essayQs.reduce((acc, q) => acc + Math.max(0, Number(q.points) || 0), 0)
+  );
+  const maxTotalScore = roundScore2(maxScorePg + maxScoreEssay);
 
   let rawPgTotal = 0;
 
@@ -492,7 +532,8 @@ export function computeWeightedScore(
     const studentAns = answers?.[q.id]?.answer;
     if (studentAns === undefined || studentAns === null || studentAns === '') return;
 
-    const qPoints = Number(q.points) || 0;
+    const qPoints = Math.max(0, Number(q.points) || 0);
+    if (qPoints <= 0) return;
 
     if (q.type === 'pg' && Array.isArray(q.correctAnswers)) {
       if (studentAns === q.correctAnswers[0]) {
@@ -546,23 +587,27 @@ export function computeWeightedScore(
     }
   });
 
-  const scorePg = roundScore2(Math.max(0, Math.min(maxObjectiveScore, rawPgTotal)));
+  const scorePg = roundScore2(Math.max(0, Math.min(maxScorePg, rawPgTotal)));
   const clampedEssay = hasEssay
-    ? roundScore2(Math.max(0, Math.min(maxEssayScore, Number(essayScore) || 0)))
+    ? roundScore2(Math.max(0, Math.min(maxScoreEssay, Number(essayScore) || 0)))
     : 0;
-  const finalScore = roundScore2(Math.min(100, scorePg + clampedEssay));
+  const finalScore = roundScore2(scorePg + clampedEssay);
 
   return {
     scorePg,
     scoreEssay: clampedEssay,
     finalScore,
-    hasEssay
+    hasEssay,
+    maxScorePg,
+    maxScoreEssay,
+    maxTotalScore
   };
 }
 
 /**
- * Recalculates a single saved student exam session against the current weighted question bank.
- * Preserves essay scores (from per-question `scoreObtained` or `session.scoreEssay`, capped at 20 / 100).
+ * Recalculates a single saved student exam session purely from the ACTUAL `points` configured
+ * on each question in the current question bank (supporting both manual custom weights and
+ * automatic 100 / 80+20 weights).
  */
 export function recalculateSessionWithQuestionBank(
   session: StudentExamSession,
@@ -592,8 +637,7 @@ export function recalculateSessionWithQuestionBank(
     return { session, changed: false };
   }
 
-  const weightedPkg = recalculatePackageWeights(packageQuestions);
-  const essayQs = weightedPkg.filter(q => isEssayQuestion(q));
+  const essayQs = packageQuestions.filter(q => isEssayQuestion(q));
 
   // Derive essay score from per-question graded `scoreObtained` if available, else fallback to existing scoreEssay
   let derivedEssayScore = 0;
@@ -604,14 +648,15 @@ export function recalculateSessionWithQuestionBank(
       const graded = answers[eq.id]?.scoreObtained;
       if (graded !== undefined && graded !== null && Number.isFinite(Number(graded))) {
         hasPerQuestionGrade = true;
-        sumGraded += Math.max(0, Math.min(eq.points, Number(graded)));
+        const maxEq = Math.max(0, Number(eq.points) || 0);
+        sumGraded += Math.max(0, Math.min(maxEq, Number(graded)));
       }
     });
     derivedEssayScore = hasPerQuestionGrade ? roundScore2(sumGraded) : Number(session.scoreEssay) || 0;
   }
 
   const { scorePg, scoreEssay, finalScore } = computeWeightedScore(
-    weightedPkg,
+    packageQuestions,
     answers,
     derivedEssayScore
   );
@@ -636,7 +681,7 @@ export function recalculateSessionWithQuestionBank(
       scoreEssay,
       finalScore,
       isPassed,
-      totalQuestions: weightedPkg.length,
+      totalQuestions: packageQuestions.length,
       updatedAt: new Date().toISOString(),
       adminActionAt: Date.now()
     },

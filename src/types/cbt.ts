@@ -123,6 +123,8 @@ export interface Question {
   difficulty?: 'mudah' | 'sedang' | 'sukar';
 }
 
+export type PackageScoringMode = 'manual' | 'auto';
+
 export interface QuestionBank {
   id: string;
   subjectId: string;
@@ -133,6 +135,8 @@ export interface QuestionBank {
   teacherName: string;
   totalQuestions: number;
   questions: Question[];
+  packageScoringModes?: Record<string, PackageScoringMode>;
+  weightSchemaVersion?: number;
 }
 
 export interface ExamSchedule {

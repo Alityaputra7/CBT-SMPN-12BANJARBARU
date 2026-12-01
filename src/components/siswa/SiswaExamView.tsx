@@ -42,7 +42,7 @@ import { MathTextRenderer, containsMathSyntax } from '../common/MathTextRenderer
 import { ImageZoomModal } from '../common/ImageZoomModal';
 import { ExamRulesModal } from './ExamRulesModal';
 import { isQuestionMatchingClass, isExamMatchingStudentClass } from '../../utils/classGroups';
-import { formatPointsDisplay, isEssayQuestion } from '../../utils/questionWeighting';
+import { formatPointsDisplay, isEssayQuestion, roundScore2 } from '../../utils/questionWeighting';
 import { fetchServerData } from '../../utils/apiSync';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
@@ -3322,7 +3322,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
         {schoolSetting.allowStudentViewResult && (() => {
           const examHasEssay = questions.some(q => isEssayQuestion(q));
-          const maxPg = examHasEssay ? 80 : 100;
+          const maxPg = roundScore2(
+            questions
+              .filter(q => !isEssayQuestion(q))
+              .reduce((acc, q) => acc + Math.max(0, Number(q.points) || 0), 0)
+          );
+          const maxEssay = roundScore2(
+            questions
+              .filter(q => isEssayQuestion(q))
+              .reduce((acc, q) => acc + Math.max(0, Number(q.points) || 0), 0)
+          );
+          const maxTotal = roundScore2(maxPg + maxEssay) || 100;
           return (
             <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
               <span className="text-xs font-semibold text-slate-500">
@@ -3331,13 +3341,13 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                   : `Nilai Ujian (${exam.subjectName}):`}
               </span>
               <div className="text-3xl font-bold font-mono text-blue-700">
-                {formatPointsDisplay(session.finalScore)} / 100
+                {formatPointsDisplay(session.finalScore)} / {formatPointsDisplay(maxTotal)}
               </div>
               {examHasEssay && (
                 <div className="flex items-center justify-center gap-3 text-[11px] font-mono text-slate-600">
-                  <span>PG/Objektif: <strong>{formatPointsDisplay(session.scorePg)}</strong> / {maxPg}</span>
+                  <span>PG/Objektif: <strong>{formatPointsDisplay(session.scorePg)}</strong> / {formatPointsDisplay(maxPg)}</span>
                   <span>·</span>
-                  <span>Esai: <strong>{formatPointsDisplay(session.scoreEssay)}</strong> / 20</span>
+                  <span>Esai: <strong>{formatPointsDisplay(session.scoreEssay)}</strong> / {formatPointsDisplay(maxEssay)}</span>
                 </div>
               )}
               <div className="text-xs">

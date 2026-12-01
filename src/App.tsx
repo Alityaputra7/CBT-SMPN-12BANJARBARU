@@ -645,11 +645,12 @@ export default function App() {
         if (Array.isArray(d.auditLogs)) setAuditLogs(d.auditLogs);
       }
 
-      // Overlay Supabase cbt_questions (with compressed question & option images) on top of local bank
+      // Overlay Supabase cbt_questions (with compressed question & option images and custom manual points)
       if (isSupabaseConfigured && supQuestionsRes.questions && supQuestionsRes.questions.length > 0) {
-        const mergedBank = reconcileWeightedQuestionBank(
-          mergeRemoteQuestionsIntoBank(nextQuestionBank, supQuestionsRes.questions)
-        ).questionBank;
+        const mergedBank: QuestionBank = {
+          ...mergeRemoteQuestionsIntoBank(nextQuestionBank, supQuestionsRes.questions),
+          weightSchemaVersion: 2
+        };
         nextQuestionBank = mergedBank;
         questionBankRef.current = mergedBank;
         setQuestionBank(mergedBank);
@@ -788,9 +789,10 @@ export default function App() {
       onChange: () => {
         void fetchQuestionsFromSupabase().then(res => {
           if (res.questions && res.questions.length > 0) {
-            const merged = reconcileWeightedQuestionBank(
-              mergeRemoteQuestionsIntoBank(questionBankRef.current, res.questions)
-            ).questionBank;
+            const merged: QuestionBank = {
+              ...mergeRemoteQuestionsIntoBank(questionBankRef.current, res.questions),
+              weightSchemaVersion: 2
+            };
             questionBankRef.current = merged;
             setQuestionBank(merged);
             saveToStorage(STORAGE_KEYS.QUESTIONS, merged);
@@ -967,9 +969,12 @@ export default function App() {
             });
           }
           if (d.questionBank) {
-            const normalizedPolled = reconcileWeightedQuestionBank(d.questionBank).questionBank;
-            questionBankRef.current = normalizedPolled;
-            setQuestionBank(normalizedPolled);
+            const syncedPolled: QuestionBank = {
+              ...d.questionBank,
+              weightSchemaVersion: d.questionBank.weightSchemaVersion ?? 2
+            };
+            questionBankRef.current = syncedPolled;
+            setQuestionBank(syncedPolled);
           }
           if (Array.isArray(d.auditLogs)) setAuditLogs(d.auditLogs);
           setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
@@ -1233,9 +1238,12 @@ export default function App() {
     }
   };
 
-  // Synchronized question bank updater: auto-normalizes 100 / (80+20) weights and syncs exams & Supabase
+  // Synchronized question bank updater: preserves exact manual or auto weights and syncs exams & Supabase
   const handleUpdateQuestionBank = (rawBank: QuestionBank) => {
-    const newBank = reconcileWeightedQuestionBank(rawBank).questionBank;
+    const newBank: QuestionBank = {
+      ...rawBank,
+      weightSchemaVersion: 2
+    };
     const prevQuestions = questionBankRef.current.questions || [];
     const prevById = new Map(prevQuestions.map(q => [q.id, q]));
     const newIds = new Set(newBank.questions.map(q => q.id));
