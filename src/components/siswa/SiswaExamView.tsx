@@ -42,6 +42,7 @@ import { MathTextRenderer, containsMathSyntax } from '../common/MathTextRenderer
 import { ImageZoomModal } from '../common/ImageZoomModal';
 import { ExamRulesModal } from './ExamRulesModal';
 import { isQuestionMatchingClass, isExamMatchingStudentClass } from '../../utils/classGroups';
+import { formatPointsDisplay, isEssayQuestion } from '../../utils/questionWeighting';
 import { fetchServerData } from '../../utils/apiSync';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
@@ -1490,12 +1491,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const buildLocalSessionSnapshot = (overrides?: Partial<StudentExamSession>): StudentExamSession => {
     const latest = sessionRef.current;
     const answersSnapshot = overrides?.answers ?? localAnswersRef.current;
-    const { scorePg, finalScore } = calculateProvisionalScore(questions, answersSnapshot, latest.scoreEssay || 0);
+    const { scorePg, scoreEssay, finalScore } = calculateProvisionalScore(
+      questions,
+      answersSnapshot,
+      latest.scoreEssay || 0
+    );
     return {
       ...latest,
       ...overrides,
       answers: answersSnapshot,
       scorePg,
+      scoreEssay,
       finalScore,
       isPassed: finalScore >= exam.kkm,
       currentQuestionIndex: overrides?.currentQuestionIndex ?? currentQuestionIndexRef.current,
@@ -3314,25 +3320,40 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           )}
         </div>
 
-        {schoolSetting.allowStudentViewResult && (
-          <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
-            <span className="text-xs font-semibold text-slate-500">Nilai Ujian Sementara ({exam.subjectName}):</span>
-            <div className="text-3xl font-bold font-mono text-blue-700">
-              {session.finalScore} / 100
-            </div>
-            <div className="text-xs">
-              {session.finalScore >= exam.kkm ? (
-                <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                  Tuntas KKM ({exam.kkm})
-                </span>
-              ) : (
-                <span className="text-rose-700 font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                  Belum Tuntas KKM ({exam.kkm})
-                </span>
+        {schoolSetting.allowStudentViewResult && (() => {
+          const examHasEssay = questions.some(q => isEssayQuestion(q));
+          const maxPg = examHasEssay ? 80 : 100;
+          return (
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+              <span className="text-xs font-semibold text-slate-500">
+                {examHasEssay
+                  ? `Nilai Ujian Sementara (${exam.subjectName} — Menunggu Koreksi Esai):`
+                  : `Nilai Ujian (${exam.subjectName}):`}
+              </span>
+              <div className="text-3xl font-bold font-mono text-blue-700">
+                {formatPointsDisplay(session.finalScore)} / 100
+              </div>
+              {examHasEssay && (
+                <div className="flex items-center justify-center gap-3 text-[11px] font-mono text-slate-600">
+                  <span>PG/Objektif: <strong>{formatPointsDisplay(session.scorePg)}</strong> / {maxPg}</span>
+                  <span>·</span>
+                  <span>Esai: <strong>{formatPointsDisplay(session.scoreEssay)}</strong> / 20</span>
+                </div>
               )}
+              <div className="text-xs">
+                {session.finalScore >= exam.kkm ? (
+                  <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                    Tuntas KKM ({exam.kkm})
+                  </span>
+                ) : (
+                  <span className="text-rose-700 font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
+                    Belum Tuntas KKM ({exam.kkm})
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {nextAvailableExam && (
           <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl text-left space-y-2">

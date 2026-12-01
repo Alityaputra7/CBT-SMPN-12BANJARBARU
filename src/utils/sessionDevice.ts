@@ -1,4 +1,5 @@
 import { Question, StudentExamSession } from '../types/cbt';
+import { computeWeightedScore } from './questionWeighting';
 
 const BROWSER_DEVICE_ID_KEY = 'SMPN12_CBT_BROWSER_DEVICE_ID';
 const STUDENT_SESSION_PREFIX = 'SMPN12_CBT_STUDENT_SESS_';
@@ -66,63 +67,18 @@ export function detectClientDeviceInfo(): string {
 
 /**
  * Calculates real-time automatic score (PG, PG Kompleks, Benar/Salah, Isian, Mencocokkan)
- * so Operator monitoring displays accurate live "Nilai Sementara / Akhir".
+ * using the normalized 100 (objective-only) or 80 PG + 20 Essay = 100 weighting rule.
  */
 export function calculateProvisionalScore(
   questions: Question[],
   answers: StudentExamSession['answers'],
   essayScore = 0
-): { scorePg: number; finalScore: number } {
-  let scorePgTotal = 0;
-
-  questions.forEach(q => {
-    const studentAns = answers?.[q.id]?.answer;
-    if (studentAns === undefined || studentAns === null || studentAns === '') return;
-
-    if (q.type === 'pg' && Array.isArray(q.correctAnswers)) {
-      if (studentAns === q.correctAnswers[0]) scorePgTotal += q.points;
-    } else if (q.type === 'benar_salah' && q.statements && q.statements.length > 0) {
-      try {
-        const map: Record<string, string> =
-          typeof studentAns === 'string' && studentAns.startsWith('{') ? JSON.parse(studentAns) : {};
-        let matches = 0;
-        q.statements.forEach(st => {
-          if (map[st.id] === st.correctAnswer) matches++;
-        });
-        scorePgTotal += Math.round((matches / q.statements.length) * q.points);
-      } catch {
-        // ignore invalid JSON
-      }
-    } else if (q.type === 'benar_salah' && Array.isArray(q.correctAnswers)) {
-      if (studentAns === q.correctAnswers[0]) scorePgTotal += q.points;
-    } else if (q.type === 'isian' && q.correctAnswerText) {
-      if (
-        typeof studentAns === 'string' &&
-        studentAns.trim().toLowerCase() === q.correctAnswerText.trim().toLowerCase()
-      ) {
-        scorePgTotal += q.points;
-      }
-    } else if (q.type === 'pg_kompleks' && Array.isArray(q.correctAnswers) && Array.isArray(studentAns)) {
-      const sortedCorrect = [...q.correctAnswers].sort().join(',');
-      const sortedStudent = [...studentAns].sort().join(',');
-      if (sortedCorrect === sortedStudent) scorePgTotal += q.points;
-    } else if (q.type === 'mencocokkan' && q.matchingPairs && q.matchingPairs.length > 0) {
-      try {
-        const map: Record<string, string> =
-          typeof studentAns === 'string' && studentAns.startsWith('{') ? JSON.parse(studentAns) : {};
-        let matches = 0;
-        q.matchingPairs.forEach(p => {
-          if (map[p.id] === p.rightText) matches++;
-        });
-        scorePgTotal += Math.round((matches / q.matchingPairs.length) * q.points);
-      } catch {
-        // ignore invalid JSON
-      }
-    }
-  });
-
+): { scorePg: number; scoreEssay: number; finalScore: number } {
+  const { scorePg, scoreEssay, finalScore } = computeWeightedScore(questions, answers, essayScore);
   return {
-    scorePg: scorePgTotal,
-    finalScore: scorePgTotal + (essayScore || 0)
+    scorePg,
+    scoreEssay,
+    finalScore
   };
 }
+

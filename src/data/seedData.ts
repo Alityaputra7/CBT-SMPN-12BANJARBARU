@@ -189,6 +189,10 @@ export const INITIAL_SUBJECTS: Subject[] = [
 ];
 
 import { OFFICIAL_QUESTION_LIST, OFFICIAL_EXAM_SCHEDULES } from './officialQuestions';
+import {
+  doesBankNeedWeightNormalization,
+  recalculateAllQuestionWeights
+} from '../utils/questionWeighting';
 import { MTK_ALL_OFFICIAL_QUESTIONS } from './mathOfficialQuestions';
 import {
   GRADE_7_UPLOADED_OFFICIAL_QUESTIONS,
@@ -906,6 +910,32 @@ export function reconcileOfficialInfPrakaryaBanks(
     migrated: true,
   };
 }
+
+/**
+ * Ensures every Subject × Class package in a loaded questionBank strictly follows
+ * the automatic proportional weighting rule (100 objective-only, or 80 objective + 20 essay = 100).
+ */
+export function reconcileWeightedQuestionBank(
+  loadedBank?: QuestionBank | null
+): { questionBank: QuestionBank; migrated: boolean } {
+  const safeBank: QuestionBank =
+    loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
+
+  if (!doesBankNeedWeightNormalization(safeBank.questions)) {
+    return { questionBank: safeBank, migrated: false };
+  }
+
+  const normalizedQuestions = recalculateAllQuestionWeights(safeBank.questions);
+  return {
+    questionBank: {
+      ...safeBank,
+      totalQuestions: normalizedQuestions.length,
+      questions: normalizedQuestions
+    },
+    migrated: true
+  };
+}
+
 
 
 

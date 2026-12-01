@@ -762,7 +762,7 @@ export async function submitExamToSupabase(params: {
     onRetryStatus,
   } = params;
   const compactAnswers = buildCompactAnswersJson(session.answers || {});
-  const { scorePg, finalScore } = calculateProvisionalScore(
+  const { scorePg, scoreEssay, finalScore } = calculateProvisionalScore(
     questions,
     compactAnswers,
     session.scoreEssay || 0
@@ -783,7 +783,7 @@ export async function submitExamToSupabase(params: {
     updatedAt: nowIso,
     timeRemainingSeconds: 0,
     scorePg,
-    scoreEssay: session.scoreEssay || 0,
+    scoreEssay,
     finalScore,
     isPassed: finalScore >= kkm,
     isLocked: false,

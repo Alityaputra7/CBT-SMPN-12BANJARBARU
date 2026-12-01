@@ -10,6 +10,7 @@ import {
   isSessionCompleted
 } from '../types/cbt';
 import { isExamMatchingStudentClass } from './classGroups';
+import { roundScore2 } from './questionWeighting';
 
 export interface ExportFilterOptions {
   subjectId: string;
@@ -419,9 +420,9 @@ export function getFilteredResultRows(
     if (statusFilter === 'in_progress' && statusCode !== 'in_progress') continue;
     if (statusFilter === 'not_started' && statusCode !== 'not_started') continue;
 
-    const scorePg = s?.scorePg ?? 0;
-    const scoreEssay = s?.scoreEssay ?? 0;
-    const finalScore = s?.finalScore ?? 0;
+    const scorePg = roundScore2(s?.scorePg ?? 0);
+    const scoreEssay = roundScore2(s?.scoreEssay ?? 0);
+    const finalScore = roundScore2(s?.finalScore ?? 0);
 
     rows.push({
       no: 0,

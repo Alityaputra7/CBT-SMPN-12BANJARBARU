@@ -24,6 +24,7 @@ import {
   reconcileOfficialGrade9Banks,
   reconcileOfficialPaiBtqPjokIpa9Banks,
   reconcileOfficialInfPrakaryaBanks,
+  reconcileWeightedQuestionBank,
 } from './src/data/seedData';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -117,6 +118,9 @@ try {
         paiBtqPjokIpa9Reconciled.questionBank,
         paiBtqPjokIpa9Reconciled.exams
       );
+      const weightsReconciled = reconcileWeightedQuestionBank(
+        infPrakaryaReconciled.questionBank
+      );
       if (
         diskReconciled.migrated ||
         mathReconciled.migrated ||
@@ -124,16 +128,17 @@ try {
         grade8Reconciled.migrated ||
         grade9Reconciled.migrated ||
         paiBtqPjokIpa9Reconciled.migrated ||
-        infPrakaryaReconciled.migrated
+        infPrakaryaReconciled.migrated ||
+        weightsReconciled.migrated
       ) {
         inMemoryStore.teachers = diskReconciled.teachers;
         inMemoryStore.subjects = diskReconciled.subjects;
-        inMemoryStore.questionBank = infPrakaryaReconciled.questionBank;
+        inMemoryStore.questionBank = weightsReconciled.questionBank;
         inMemoryStore.exams = infPrakaryaReconciled.exams;
         storeVersion++;
         lastUpdated = Date.now();
         saveStoreToDisk();
-        console.log('[CBT Server] Migrated legacy teachers/subjects/question banks on disk to latest official database');
+        console.log('[CBT Server] Migrated legacy teachers/subjects/question banks & automatic weights on disk to latest official database');
       }
       console.log(`[CBT Server] Loaded existing shared database from ${DATA_FILE} (Version ${storeVersion})`);
     } else {

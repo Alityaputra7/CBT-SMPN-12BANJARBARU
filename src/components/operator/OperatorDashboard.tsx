@@ -30,7 +30,8 @@ import {
   CheckSquare,
   Square,
   Unlock,
-  Radio
+  Radio,
+  Calculator
 } from 'lucide-react';
 import { 
   Student, 
@@ -71,13 +72,20 @@ import {
   isQuestionMatchingClass, 
   getQuestionClassLabel 
 } from '../../utils/classGroups';
+import {
+  recalculateAllQuestionWeights,
+  getPackageWeightSummary,
+  formatPointsDisplay,
+  recalculateSessionWithQuestionBank
+} from '../../utils/questionWeighting';
 import { downloadExamCardsAsHtml } from '../../utils/cardDownloader';
 import { formatDateIndo, validateExamSchedule } from '../../utils/scheduleValidator';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
   unlockStudentSessionInSupabase,
   calculateUnlockCooldown,
-  formatCooldownMMSS
+  formatCooldownMMSS,
+  syncMultipleSessionsWithDetails
 } from '../../services/supabaseExamService';
 
 interface OperatorDashboardProps {
@@ -230,6 +238,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [monitorNowMs, setMonitorNowMs] = useState<number>(() => Date.now());
   const [studentSearch, setStudentSearch] = useState('');
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
+  const [isRecalculatingScores, setIsRecalculatingScores] = useState<boolean>(false);
   const [monitorSearch, setMonitorSearch] = useState('');
   const [monitorClassFilter, setMonitorClassFilter] = useState<string>('all');
   const [monitorExamFilter, setMonitorExamFilter] = useState<string>('all');
@@ -647,7 +656,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   // Questions Management
   const handleSaveSingleQuestion = (question: Question, targetSubjectId: string, targetClassId: string) => {
     const existingIndex = questionBank.questions.findIndex(q => q.id === question.id);
-    let updatedQuestions: Question[];
+    let rawUpdatedQuestions: Question[];
 
     const finalSubjectId = targetSubjectId || (selectedQSubjectFilter !== 'all' ? selectedQSubjectFilter : 'sbj-mat');
     const finalClassId = targetClassId || (selectedQClassFilter !== 'all' ? selectedQClassFilter : 'cls-1');
@@ -664,14 +673,17 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     };
 
     if (existingIndex >= 0) {
-      updatedQuestions = [...questionBank.questions];
-      updatedQuestions[existingIndex] = preparedQuestion;
+      rawUpdatedQuestions = [...questionBank.questions];
+      rawUpdatedQuestions[existingIndex] = preparedQuestion;
       onAddAuditLog('EDIT_SOAL', `Operator memperbarui soal #${preparedQuestion.number} (${preparedQuestion.type})`);
     } else {
       preparedQuestion.number = questionBank.questions.length + 1;
-      updatedQuestions = [...questionBank.questions, preparedQuestion];
+      rawUpdatedQuestions = [...questionBank.questions, preparedQuestion];
       onAddAuditLog('TAMBAH_SOAL', `Operator menambahkan soal baru untuk mapel ${finalSubjectId} (${preparedQuestion.type})`);
     }
+
+    const updatedQuestions = recalculateAllQuestionWeights(rawUpdatedQuestions);
+    const savedWeighted = updatedQuestions.find(q => q.id === preparedQuestion.id) || preparedQuestion;
 
     onUpdateQuestionBank({
       ...questionBank,
@@ -680,7 +692,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     });
     setEditingQuestion(null);
     setShowQuestionEditorModal(false);
-    alert(`Soal berhasil disimpan dan langsung disinkronkan ke paket ujian peserta.`);
+    alert(`Soal berhasil disimpan (Bobot otomatis: ${formatPointsDisplay(savedWeighted.points)} poin) dan langsung disinkronkan ke paket ujian peserta.`);
   };
 
   const handleSaveImportedQuestions = (imported: Question[], targetSubjectId: string, targetClassId: string) => {
@@ -699,15 +711,15 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       bankId: `qbank-${finalSubjectId}`,
       number: startingNum + idx
     }));
-    const updated = [...questionBank.questions, ...renumbered];
+    const updated = recalculateAllQuestionWeights([...questionBank.questions, ...renumbered]);
 
     onUpdateQuestionBank({
       ...questionBank,
       totalQuestions: updated.length,
       questions: updated
     });
-    onAddAuditLog('IMPOR_SOAL_MASSAL', `Operator berhasil mengimpor ${imported.length} butir soal baru ke mapel ${finalSubjectId}`);
-    alert(`Berhasil menambahkan ${imported.length} butir soal ke bank soal mapel terpilih. Soal langsung aktif untuk ujian siswa!`);
+    onAddAuditLog('IMPOR_SOAL_MASSAL', `Operator berhasil mengimpor ${imported.length} butir soal baru ke mapel ${finalSubjectId} (bobot otomatis 100 poin)`);
+    alert(`Berhasil menambahkan ${imported.length} butir soal ke bank soal mapel terpilih. Seluruh bobot soal otomatis disesuaikan menjadi tepat 100 poin!`);
   };
 
   const handleToggleSelectQ = (qId: string) => {
@@ -729,28 +741,32 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const handleBulkDeleteQ = () => {
     if (selectedQIds.length === 0) return;
     if (confirm(`Apakah Anda yakin ingin menghapus ${selectedQIds.length} butir soal terpilih? Tindakan ini tidak dapat dibatalkan.`)) {
-      const remainingQuestions = questionBank.questions.filter(q => !selectedQIds.includes(q.id));
+      const remainingQuestions = recalculateAllQuestionWeights(
+        questionBank.questions.filter(q => !selectedQIds.includes(q.id))
+      );
       onUpdateQuestionBank({
         ...questionBank,
         totalQuestions: remainingQuestions.length,
         questions: remainingQuestions
       });
-      onAddAuditLog('HAPUS_SOAL_MASSAL', `Operator menghapus ${selectedQIds.length} butir soal secara massal`);
+      onAddAuditLog('HAPUS_SOAL_MASSAL', `Operator menghapus ${selectedQIds.length} butir soal secara massal dan menyesuaikan bobot otomatis`);
       setSelectedQIds([]);
-      alert(`Berhasil menghapus ${selectedQIds.length} butir soal.`);
+      alert(`Berhasil menghapus ${selectedQIds.length} butir soal. Bobot sisa soal otomatis disesuaikan menjadi tepat 100 poin.`);
     }
   };
 
   const handleDeleteQuestion = (qId: string) => {
     if (confirm('Hapus butir soal ini dari bank soal?')) {
-      const filtered = questionBank.questions.filter(q => q.id !== qId);
+      const filtered = recalculateAllQuestionWeights(
+        questionBank.questions.filter(q => q.id !== qId)
+      );
       onUpdateQuestionBank({
         ...questionBank,
         totalQuestions: filtered.length,
         questions: filtered
       });
       setSelectedQIds(prev => prev.filter(id => id !== qId));
-      onAddAuditLog('HAPUS_SOAL', `Operator menghapus butir soal`);
+      onAddAuditLog('HAPUS_SOAL', `Operator menghapus butir soal dan memperbarui bobot otomatis`);
     }
   };
 
@@ -761,12 +777,94 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       number: questionBank.questions.length + 1,
       prompt: `${q.prompt} (Salinan)`
     };
+    const updated = recalculateAllQuestionWeights([...questionBank.questions, dup]);
     onUpdateQuestionBank({
       ...questionBank,
-      totalQuestions: questionBank.questions.length + 1,
-      questions: [...questionBank.questions, dup]
+      totalQuestions: updated.length,
+      questions: updated
     });
-    onAddAuditLog('DUPLIKAT_SOAL', `Operator menduplikasi butir soal #${q.number}`);
+    onAddAuditLog('DUPLIKAT_SOAL', `Operator menduplikasi butir soal #${q.number} dan menghitung ulang bobot otomatis`);
+  };
+
+  const handleRecalculateBankWeights = () => {
+    const updated = recalculateAllQuestionWeights(questionBank.questions, {
+      subjectId: selectedQSubjectFilter,
+      classId: selectedQClassFilter
+    });
+    onUpdateQuestionBank({
+      ...questionBank,
+      totalQuestions: updated.length,
+      questions: updated
+    });
+    onAddAuditLog(
+      'HITUNG_ULANG_BOBOT_SOAL',
+      `Operator menghitung ulang bobot soal otomatis (Mapel: ${selectedQSubjectFilter}, Kelas: ${selectedQClassFilter})`
+    );
+    alert('Bobot soal pada paket terpilih telah dihitung ulang secara otomatis (100 poin tanpa esai, atau 80 PG + 20 Esai = 100 poin).');
+  };
+
+  const handleRecalculateSavedScores = async (targetSubjectId: string) => {
+    if (isRecalculatingScores) return;
+    const subjectObj = subjects.find(s => s.id === targetSubjectId);
+    const matchingExamIds = new Set(
+      exams.filter(e => e.subjectId === targetSubjectId).map(e => e.id)
+    );
+
+    if (
+      !confirm(
+        `Hitung ulang seluruh nilai tersimpan untuk mata pelajaran "${subjectObj?.name || targetSubjectId}" menggunakan bobot soal otomatis terbaru (100 poin / 80 PG + 20 Esai)?`
+      )
+    ) {
+      return;
+    }
+
+    setIsRecalculatingScores(true);
+    try {
+      const normalizedQuestions = recalculateAllQuestionWeights(questionBank.questions);
+      const changedSessions: StudentExamSession[] = [];
+      let checkedCount = 0;
+
+      const nextSessions = sessions.map(sess => {
+        if (!matchingExamIds.has(sess.examId)) return sess;
+        if (
+          selectedClassFilter !== 'all' &&
+          !isQuestionMatchingClass(selectedClassFilter, undefined, sess.classId)
+        ) {
+          return sess;
+        }
+        checkedCount++;
+        const { session: recalculated, changed } = recalculateSessionWithQuestionBank(
+          sess,
+          normalizedQuestions,
+          exams,
+          resultsKkm
+        );
+        if (changed) {
+          changedSessions.push(recalculated);
+        }
+        return recalculated;
+      });
+
+      if (changedSessions.length > 0) {
+        onUpdateSessions(nextSessions);
+        if (isSupabaseConfigured) {
+          await syncMultipleSessionsWithDetails(changedSessions);
+        }
+        onAddAuditLog(
+          'HITUNG_ULANG_NILAI_TERSIMPAN',
+          `Operator menghitung ulang ${changedSessions.length} nilai siswa pada mapel ${subjectObj?.name || targetSubjectId} sesuai bobot 100 poin`
+        );
+        alert(
+          `Berhasil menghitung ulang ${changedSessions.length} dari ${checkedCount} sesi ujian siswa (${subjectObj?.name || targetSubjectId}) sesuai bobot otomatis 100 poin${isSupabaseConfigured ? ' dan disinkronkan ke Supabase' : ''}.`
+        );
+      } else {
+        alert(
+          `Semua ${checkedCount} sesi ujian tersimpan untuk ${subjectObj?.name || targetSubjectId} sudah sesuai dengan bobot soal otomatis terbaru.`
+        );
+      }
+    } finally {
+      setIsRecalculatingScores(false);
+    }
   };
 
   const filteredStudents = students.filter(s => {
@@ -1853,9 +1951,19 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
+                type="button"
+                onClick={handleRecalculateBankWeights}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors cursor-pointer"
+                title="Hitung ulang bobot seluruh soal pada filter ini agar tepat 100 poin (100 PG atau 80 PG + 20 Esai)"
+              >
+                <Calculator className="w-3.5 h-3.5 text-indigo-600" />
+                Hitung Ulang Bobot Otomatis
+              </button>
+              <button
                 onClick={() => {
-                  onUpdateQuestionBank({ ...questionBank, totalQuestions: questionBank.questions.length });
-                  alert(`Berhasil menyinkronkan ${questionBank.questions.length} butir soal ke semua jadwal ujian siswa.`);
+                  const normalized = recalculateAllQuestionWeights(questionBank.questions);
+                  onUpdateQuestionBank({ ...questionBank, totalQuestions: normalized.length, questions: normalized });
+                  alert(`Berhasil menyinkronkan ${normalized.length} butir soal (bobot otomatis 100 poin/paket) ke semua jadwal ujian siswa.`);
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
                 title="Sinkronkan butir soal terbaru ke lembar ujian siswa"
@@ -1960,9 +2068,51 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
             });
 
             const allSelected = filteredQuestions.length > 0 && filteredQuestions.every(q => selectedQIds.includes(q.id));
+            const weightSummary = getPackageWeightSummary(filteredQuestions);
 
             return (
               <div className="space-y-3">
+                {/* Weight Composition Summary Banner */}
+                {weightSummary.totalCount > 0 && (
+                  <div
+                    className={`p-3.5 rounded-xl border text-xs flex flex-col gap-2 ${
+                      weightSummary.isAllNormalized
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50 border-amber-300 text-amber-900'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-semibold">
+                        <Calculator className="w-4 h-4 shrink-0 text-emerald-700" />
+                        <span>{weightSummary.summaryText}</span>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-600">
+                        Rasio Kesukaran: Mudah 1× · Sedang 1.5× · Sukar 2×
+                      </span>
+                    </div>
+                    {weightSummary.packageCount > 1 && weightSummary.packageCount <= 9 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-emerald-200/70">
+                        {weightSummary.packages.map(pkg => {
+                          const subCode = subjects.find(s => s.id === pkg.subjectId)?.code || pkg.subjectId;
+                          return (
+                            <span
+                              key={pkg.key}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/90 border border-emerald-200 text-[11px] font-mono text-slate-700"
+                            >
+                              <strong className="text-slate-900">
+                                {selectedQSubjectFilter === 'all' ? `${subCode} · ` : ''}Kelas {pkg.gradeBucket}:
+                              </strong>
+                              {pkg.hasEssay
+                                ? `${pkg.objectiveCount} PG (${formatPointsDisplay(pkg.objectiveTotalPoints)}) + ${pkg.essayCount} Esai (${formatPointsDisplay(pkg.essayTotalPoints)}) = ${formatPointsDisplay(pkg.grandTotalPoints)}`
+                                : `${pkg.objectiveCount} PG (${formatPointsDisplay(pkg.objectiveTotalPoints)} Poin)`}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between text-xs text-slate-500 px-1 pb-1 border-b border-slate-100">
                   <div className="flex items-center gap-2">
                     <button
@@ -2409,6 +2559,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </button>
                 )}
                 <button
+                  type="button"
+                  onClick={() => void handleRecalculateSavedScores(effectiveSubId)}
+                  disabled={isRecalculatingScores}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors cursor-pointer shadow-2xs disabled:opacity-60"
+                  title="Hitung ulang seluruh nilai tersimpan mapel ini menggunakan bobot otomatis 100 poin (100 PG atau 80 PG + 20 Esai)"
+                >
+                  <Calculator className={`w-3.5 h-3.5 text-amber-700 ${isRecalculatingScores ? 'animate-pulse' : ''}`} />
+                  <span>{isRecalculatingScores ? 'Menghitung...' : 'Hitung Ulang Nilai Tersimpan'}</span>
+                </button>
+                <button
                   onClick={handleOpenResetBatch}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors cursor-pointer shadow-2xs"
                   title="Reset hasil ujian massal untuk seluruh peserta atau kelas tertentu"
@@ -2612,9 +2772,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         <td className="py-2 px-3 font-medium text-slate-900">{r.studentName}</td>
                         <td className="py-2 px-2 text-center text-slate-600">{r.gender}</td>
                         <td className="py-2 px-3 text-center text-slate-700 font-medium">{r.className}</td>
-                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scorePg}</td>
-                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scoreEssay}</td>
-                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{r.finalScore}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{formatPointsDisplay(r.scorePg)}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{formatPointsDisplay(r.scoreEssay)}</td>
+                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{formatPointsDisplay(r.finalScore)}</td>
                         <td className="py-2 px-3 text-center">
                           {r.isPassed ? (
                             <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
@@ -3255,6 +3415,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           initialQuestion={editingQuestion}
           initialSubjectId={selectedQSubjectFilter !== 'all' ? selectedQSubjectFilter : undefined}
           initialClassId={selectedQClassFilter !== 'all' ? selectedQClassFilter : undefined}
+          existingQuestions={questionBank.questions}
         />
       )}
 

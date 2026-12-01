@@ -26,7 +26,8 @@ import {
   reconcileOfficialGrade8Banks,
   reconcileOfficialGrade9Banks,
   reconcileOfficialPaiBtqPjokIpa9Banks,
-  reconcileOfficialInfPrakaryaBanks
+  reconcileOfficialInfPrakaryaBanks,
+  reconcileWeightedQuestionBank
 } from '../data/seedData';
 
 export interface CbtStorePayload {
@@ -131,12 +132,15 @@ export async function fetchServerData(): Promise<CbtServerDataResponse | null> {
         paiBtqPjokIpa9Reconciled.questionBank,
         paiBtqPjokIpa9Reconciled.exams
       );
+      const weightsReconciled = reconcileWeightedQuestionBank(
+        infPrakaryaReconciled.questionBank
+      );
       cachedStore = {
         ...cachedStore,
         ...json.data,
         teachers: reconciled.teachers,
         subjects: reconciled.subjects,
-        questionBank: infPrakaryaReconciled.questionBank,
+        questionBank: weightsReconciled.questionBank,
         exams: infPrakaryaReconciled.exams,
       };
       if (json.version) currentVersion = json.version;

@@ -559,7 +559,11 @@ const GRADE_7_OFFICIAL_QUESTIONS: Question[] = [
 ];
 
 import { CURRICULUM_OFFICIAL_QUESTIONS, OFFICIAL_EXAM_SCHEDULES_ALL } from './officialCurriculumQuestions';
+import { recalculateAllQuestionWeights } from '../utils/questionWeighting';
 
-export const OFFICIAL_QUESTION_LIST: Question[] = CURRICULUM_OFFICIAL_QUESTIONS;
+export const OFFICIAL_QUESTION_LIST: Question[] = recalculateAllQuestionWeights(
+  CURRICULUM_OFFICIAL_QUESTIONS
+);
 export const OFFICIAL_EXAM_SCHEDULES = OFFICIAL_EXAM_SCHEDULES_ALL;
+
 

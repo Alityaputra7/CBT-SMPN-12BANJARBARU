@@ -21,7 +21,9 @@ import {
   Square,
   Printer,
   FileSpreadsheet,
-  ShieldAlert
+  ShieldAlert,
+  Calculator,
+  RefreshCw
 } from 'lucide-react';
 import { 
   UserAccount, 
@@ -53,6 +55,13 @@ import {
   isQuestionMatchingClass, 
   getQuestionClassLabel 
 } from '../../utils/classGroups';
+import {
+  recalculateAllQuestionWeights,
+  getPackageWeightSummary,
+  formatPointsDisplay,
+  roundScore2,
+  isEssayQuestion
+} from '../../utils/questionWeighting';
 import {
   unlockStudentSessionInSupabase,
   calculateUnlockCooldown
@@ -291,7 +300,9 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
   const handleBulkDelete = () => {
     if (selectedQuestionIds.length === 0) return;
     if (confirm(`Apakah Anda yakin ingin menghapus ${selectedQuestionIds.length} butir soal terpilih? Tindakan ini tidak dapat dibatalkan.`)) {
-      const remainingQuestions = questionBank.questions.filter(q => !selectedQuestionIds.includes(q.id));
+      const remainingQuestions = recalculateAllQuestionWeights(
+        questionBank.questions.filter(q => !selectedQuestionIds.includes(q.id))
+      );
       onUpdateQuestionBank({
         ...questionBank,
         totalQuestions: remainingQuestions.length,
@@ -301,7 +312,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       if (selectedQuestion && selectedQuestionIds.includes(selectedQuestion.id)) {
         setSelectedQuestion(remainingQuestions[0] || null);
       }
-      alert(`Berhasil menghapus ${selectedQuestionIds.length} butir soal.`);
+      alert(`Berhasil menghapus ${selectedQuestionIds.length} butir soal. Bobot sisa soal otomatis disesuaikan menjadi tepat 100 poin.`);
     }
   };
 
@@ -316,10 +327,11 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       number: questionBank.questions.length + 1,
       prompt: `${q.prompt} (Salinan)`
     };
+    const updated = recalculateAllQuestionWeights([...questionBank.questions, dup]);
     onUpdateQuestionBank({
       ...questionBank,
-      totalQuestions: questionBank.questions.length + 1,
-      questions: [...questionBank.questions, dup]
+      totalQuestions: updated.length,
+      questions: updated
     });
   };
 
@@ -330,7 +342,9 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       return;
     }
     if (confirm('Hapus butir soal ini?')) {
-      const filtered = questionBank.questions.filter(q => q.id !== id);
+      const filtered = recalculateAllQuestionWeights(
+        questionBank.questions.filter(q => q.id !== id)
+      );
       onUpdateQuestionBank({
         ...questionBank,
         totalQuestions: filtered.length,
@@ -352,7 +366,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
     const finalGrade = finalCls === 'cls-8' ? 'VIII' : (finalCls === 'cls-9' ? 'IX' : 'VII');
 
     const existingIndex = questionBank.questions.findIndex(q => q.id === question.id);
-    let updatedQuestions: Question[];
+    let rawUpdatedQuestions: Question[];
 
     const preparedQ: Question = {
       ...question,
@@ -363,22 +377,25 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
     };
 
     if (existingIndex >= 0) {
-      updatedQuestions = [...questionBank.questions];
-      updatedQuestions[existingIndex] = preparedQ;
+      rawUpdatedQuestions = [...questionBank.questions];
+      rawUpdatedQuestions[existingIndex] = preparedQ;
     } else {
       preparedQ.number = questionBank.questions.length + 1;
-      updatedQuestions = [...questionBank.questions, preparedQ];
+      rawUpdatedQuestions = [...questionBank.questions, preparedQ];
     }
+
+    const updatedQuestions = recalculateAllQuestionWeights(rawUpdatedQuestions);
+    const savedWeightedQ = updatedQuestions.find(q => q.id === preparedQ.id) || preparedQ;
 
     onUpdateQuestionBank({
       ...questionBank,
       totalQuestions: updatedQuestions.length,
       questions: updatedQuestions
     });
-    setSelectedQuestion(preparedQ);
+    setSelectedQuestion(savedWeightedQ);
     setEditingQuestion(null);
     setShowEditorModal(false);
-    alert('Butir soal berhasil disimpan dan langsung aktif untuk peserta ujian.');
+    alert(`Butir soal berhasil disimpan (Bobot otomatis: ${formatPointsDisplay(savedWeightedQ.points)} poin) dan langsung aktif untuk peserta ujian.`);
   };
 
   const handleSaveImportedQuestions = (imported: Question[], targetSubjectId: string, targetClassId: string) => {
@@ -400,20 +417,51 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       bankId: `qbank-${finalSub}`,
       number: startingNum + idx
     }));
-    const updated = [...questionBank.questions, ...renumbered];
+    const updated = recalculateAllQuestionWeights([...questionBank.questions, ...renumbered]);
 
     onUpdateQuestionBank({
       ...questionBank,
       totalQuestions: updated.length,
       questions: updated
     });
-    setSelectedQuestion(renumbered[0] || questionBank.questions[0]);
-    alert(`Berhasil mengimpor ${imported.length} butir soal ke ${finalSub}. Soal langsung aktif untuk ujian siswa.`);
+    const firstWeighted = updated.find(q => q.id === renumbered[0]?.id) || updated[0];
+    setSelectedQuestion(firstWeighted);
+    alert(`Berhasil mengimpor ${imported.length} butir soal ke ${finalSub}. Seluruh bobot soal otomatis disesuaikan menjadi tepat 100 poin!`);
+  };
+
+  const handleRecalculateGuruWeights = () => {
+    const updated = recalculateAllQuestionWeights(questionBank.questions, {
+      subjectId: selectedSubjectFilter || 'all',
+      classId: selectedClassFilter || 'all'
+    });
+    onUpdateQuestionBank({
+      ...questionBank,
+      totalQuestions: updated.length,
+      questions: updated
+    });
+    if (selectedQuestion) {
+      const refreshed = updated.find(q => q.id === selectedQuestion.id);
+      if (refreshed) setSelectedQuestion(refreshed);
+    }
+    alert('Bobot seluruh soal pada paket mata pelajaran & kelas terpilih telah dihitung ulang secara otomatis (Total tepat 100 poin: 100 PG atau 80 PG + 20 Esai).');
   };
 
   // Save manual essay grade for teacher's subject
   const handleSaveEssayScore = (session: StudentExamSession, questionId: string) => {
-    const scoreVal = Number(essayGradingScore);
+    const currentExam = exams.find(e => e.id === session.examId);
+    const exSubId = currentExam?.subjectId || selectedSubjectFilter;
+    const pkgQs = questionBank.questions.filter(
+      q =>
+        (q.subjectId === exSubId || (!q.subjectId && exSubId === 'sbj-mat')) &&
+        isQuestionMatchingClass(q.classId, q.grade, session.classId)
+    );
+    const essayQs = pkgQs.filter(q => isEssayQuestion(q));
+    const hasObjective = pkgQs.some(q => !isEssayQuestion(q));
+    const maxEssayBucket = hasObjective ? 20 : 100;
+    const targetEssayQ = essayQs.find(eq => eq.id === questionId);
+    const maxSingleScore = targetEssayQ ? Number(targetEssayQ.points) || maxEssayBucket : maxEssayBucket;
+
+    const scoreVal = roundScore2(Math.max(0, Math.min(maxSingleScore, Number(essayGradingScore) || 0)));
     const updatedAnswers = {
       ...session.answers,
       [questionId]: {
@@ -424,26 +472,17 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       }
     };
 
-    // Calculate total essay score across all essay questions matching student's subject & class
-    const currentExam = exams.find(e => e.id === session.examId);
-    const exSubId = currentExam?.subjectId || selectedSubjectFilter;
-    const essayQs = questionBank.questions.filter(
-      q =>
-        q.type === 'uraian' &&
-        (q.subjectId === exSubId || (!q.subjectId && exSubId === 'sbj-mat')) &&
-        isQuestionMatchingClass(q.classId, q.grade, session.classId)
-    );
-    
-    let totalEssayScore = 0;
+    let rawEssayTotal = 0;
     essayQs.forEach(eq => {
       if (eq.id === questionId) {
-        totalEssayScore += scoreVal;
+        rawEssayTotal += scoreVal;
       } else if (session.answers[eq.id]?.scoreObtained !== undefined) {
-        totalEssayScore += Number(session.answers[eq.id]?.scoreObtained) || 0;
+        rawEssayTotal += Math.max(0, Math.min(eq.points, Number(session.answers[eq.id]?.scoreObtained) || 0));
       }
     });
 
-    const updatedFinalScore = Math.min(100, session.scorePg + totalEssayScore);
+    const totalEssayScore = roundScore2(Math.min(maxEssayBucket, rawEssayTotal));
+    const updatedFinalScore = roundScore2(Math.min(100, (Number(session.scorePg) || 0) + totalEssayScore));
     const kkm = currentExam?.kkm || 75;
     const now = Date.now();
 
@@ -455,6 +494,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
           scoreEssay: totalEssayScore,
           finalScore: updatedFinalScore,
           isPassed: updatedFinalScore >= kkm,
+          updatedAt: new Date().toISOString(),
           adminActionAt: now
         };
       }
@@ -462,7 +502,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
     });
 
     onUpdateSessions(updatedSessions);
-    alert(`Nilai uraian siswa ${session.studentName} berhasil disimpan. Skor uraian: ${totalEssayScore}, Nilai akhir: ${updatedFinalScore}`);
+    alert(`Nilai uraian siswa ${session.studentName} berhasil disimpan. Skor uraian: ${formatPointsDisplay(totalEssayScore)} / ${maxEssayBucket}, Nilai akhir: ${formatPointsDisplay(updatedFinalScore)}`);
     setSelectedSessionForGrading(null);
     setSelectedEssayQuestion(null);
   };
@@ -623,7 +663,16 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRecalculateGuruWeights}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors cursor-pointer"
+                title="Hitung ulang bobot seluruh soal pada paket ini agar total tepat 100 poin (100 PG atau 80 PG + 20 Esai)"
+              >
+                <Calculator className="w-3.5 h-3.5 text-indigo-600" />
+                Hitung Ulang Bobot Otomatis
+              </button>
               <button
                 onClick={() => setShowImportModal(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer"
@@ -643,6 +692,52 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Automatic Weight Composition Summary Banner */}
+          {(() => {
+            const visibleForSummary = questionBank.questions.filter(q => {
+              const isOwnSubject = teacherSubjectIds.includes(q.subjectId || '');
+              if (!isOwnSubject) return false;
+              if (selectedSubjectFilter && selectedSubjectFilter !== 'all' && q.subjectId !== selectedSubjectFilter) {
+                return false;
+              }
+              return isQuestionMatchingClass(q.classId, q.grade, selectedClassFilter);
+            });
+            const weightSummary = getPackageWeightSummary(visibleForSummary);
+            if (weightSummary.totalCount === 0) return null;
+            return (
+              <div className={`p-3.5 rounded-xl border text-xs flex flex-col gap-2 ${
+                weightSummary.isAllNormalized
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <Calculator className="w-4 h-4 shrink-0 text-emerald-700" />
+                    <span>{weightSummary.summaryText}</span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-600">
+                    Rasio Kesukaran: Mudah 1× · Sedang 1.5× · Sukar 2×
+                  </span>
+                </div>
+                {weightSummary.packageCount > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-emerald-200/70">
+                    {weightSummary.packages.map(pkg => (
+                      <span
+                        key={pkg.key}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/90 border border-emerald-200 text-[11px] font-mono text-slate-700"
+                      >
+                        <strong className="text-slate-900">Kelas {pkg.gradeBucket}:</strong>
+                        {pkg.hasEssay
+                          ? `${pkg.objectiveCount} PG (${formatPointsDisplay(pkg.objectiveTotalPoints)}) + ${pkg.essayCount} Esai (${formatPointsDisplay(pkg.essayTotalPoints)}) = ${formatPointsDisplay(pkg.grandTotalPoints)}`
+                          : `${pkg.objectiveCount} PG (${formatPointsDisplay(pkg.objectiveTotalPoints)} Poin)`}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Bulk Selection Notification & Action Banner */}
           {selectedQuestionIds.length > 0 && (
@@ -1264,13 +1359,13 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                           </span>
                         </div>
                         <span className="text-xs font-mono font-bold bg-blue-100 text-blue-800 px-2.5 py-1 rounded">
-                          Skor Esai: {s.scoreEssay}p
+                          Skor Esai: {formatPointsDisplay(s.scoreEssay)}p
                         </span>
                       </div>
 
                       {essayQuestions.length === 0 ? (
                         <div className="p-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-500 italic">
-                          Tidak ada butir soal uraian untuk mata pelajaran ini. Nilai otomatis dari PG/Kompleks.
+                          Tidak ada butir soal uraian untuk mata pelajaran ini. Nilai otomatis dari PG/Kompleks (Maks 100 Poin).
                         </div>
                       ) : (
                         essayQuestions.map(eq => {
@@ -1281,11 +1376,11 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                             <div key={eq.id} className="p-3 bg-white border border-slate-200 rounded-lg text-xs space-y-2">
                               <div className="flex items-center justify-between text-slate-700">
                                 <span className="font-bold text-slate-900">
-                                  Soal Uraian #{eq.number} (Maks {eq.points} poin)
+                                  Soal Uraian #{eq.number} (Maks {formatPointsDisplay(eq.points)} poin)
                                 </span>
                                 {studentScore !== undefined ? (
                                   <span className="font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                    Skor: {studentScore}/{eq.points}
+                                    Skor: {formatPointsDisplay(studentScore)}/{formatPointsDisplay(eq.points)}
                                   </span>
                                 ) : (
                                   <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
@@ -1302,7 +1397,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                                 onClick={() => {
                                   setSelectedSessionForGrading(s);
                                   setSelectedEssayQuestion(eq);
-                                  setEssayGradingScore(studentScore !== undefined ? studentScore : Math.min(eq.points, 15));
+                                  setEssayGradingScore(studentScore !== undefined ? studentScore : eq.points);
                                 }}
                                 className="w-full py-1.5 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer text-center"
                               >
@@ -1315,7 +1410,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
 
                       <div className="flex items-center justify-between pt-1 border-t border-slate-100">
                         <span className="text-xs text-slate-600">
-                          Total Nilai Akhir: <strong className={s.finalScore >= kkm ? 'text-emerald-700' : 'text-rose-600'}>{s.finalScore}/100</strong>
+                          Total Nilai Akhir: <strong className={s.finalScore >= kkm ? 'text-emerald-700' : 'text-rose-600'}>{formatPointsDisplay(s.finalScore)}/100</strong>
                         </span>
                         <button
                           onClick={() => handleOpenResetSingle(s)}
@@ -1725,6 +1820,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
           initialQuestion={editingQuestion}
           initialSubjectId={selectedSubjectFilter}
           initialClassId={selectedClassFilter !== 'all' ? selectedClassFilter : undefined}
+          existingQuestions={questionBank.questions}
         />
       )}
 
@@ -1798,14 +1894,21 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
             <div className="space-y-3 text-xs pt-1">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Skor Diberikan (0 s/d {selectedEssayQuestion.points} Poin):
+                  Skor Diberikan (0 s/d {formatPointsDisplay(selectedEssayQuestion.points)} Poin):
                 </label>
                 <input
                   type="number"
                   min={0}
                   max={selectedEssayQuestion.points}
+                  step="0.25"
                   value={essayGradingScore}
-                  onChange={e => setEssayGradingScore(Math.min(selectedEssayQuestion.points, Math.max(0, parseInt(e.target.value) || 0)))}
+                  onChange={e => {
+                    const parsed = parseFloat(e.target.value);
+                    const safeVal = Number.isFinite(parsed)
+                      ? roundScore2(Math.min(selectedEssayQuestion.points, Math.max(0, parsed)))
+                      : 0;
+                    setEssayGradingScore(safeVal);
+                  }}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-base font-bold text-blue-700 outline-none"
                 />
               </div>

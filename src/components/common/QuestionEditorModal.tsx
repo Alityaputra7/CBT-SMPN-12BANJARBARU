@@ -28,6 +28,11 @@ import {
   formatFileSize,
   estimateDataUrlBytes
 } from '../../utils/imageCompression';
+import {
+  estimateQuestionWeightInPackage,
+  formatPointsDisplay,
+  isEssayQuestion
+} from '../../utils/questionWeighting';
 
 interface QuestionEditorModalProps {
   isOpen: boolean;
@@ -38,6 +43,7 @@ interface QuestionEditorModalProps {
   initialQuestion?: Question | null;
   initialSubjectId?: string;
   initialClassId?: string;
+  existingQuestions?: Question[];
 }
 
 type ActiveFieldTarget =
@@ -54,7 +60,8 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
   subjects,
   initialQuestion,
   initialSubjectId,
-  initialClassId
+  initialClassId,
+  existingQuestions = []
 }) => {
   if (!isOpen) return null;
 
@@ -598,28 +605,57 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Bobot Nilai</label>
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={points}
-                onChange={e => setPoints(parseInt(e.target.value) || 10)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg outline-none font-mono"
-              />
+              <label className="block font-semibold text-slate-700 mb-1">
+                Bobot Nilai <span className="text-[10px] font-normal text-blue-600">(Otomatis)</span>
+              </label>
+              {(() => {
+                const draftGrade =
+                  selectedClassId === 'cls-8' ? 'VIII' : selectedClassId === 'cls-9' ? 'IX' : 'VII';
+                const preview = estimateQuestionWeightInPackage(existingQuestions, {
+                  id: initialQuestion?.id || '__draft_preview__',
+                  subjectId: selectedSubjectId,
+                  classId: selectedClassId,
+                  grade: draftGrade,
+                  type: qType,
+                  difficulty
+                });
+                const isEss = isEssayQuestion({ type: qType });
+                return (
+                  <div className="px-3 py-2 border border-blue-200 bg-blue-50/60 rounded-lg space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-blue-800 text-xs">
+                        {preview.estimatedPoints > 0
+                          ? `± ${formatPointsDisplay(preview.estimatedPoints)} Poin`
+                          : `${formatPointsDisplay(points)} Poin`}
+                      </span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-100 text-blue-700">
+                        {isEss ? `Porsi Esai (${preview.targetBucketTotal})` : `Porsi PG (${preview.targetBucketTotal})`}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-slate-600 leading-snug">
+                      {preview.hasEssayInPackage
+                        ? `Paket ada Esai: PG/Objektif 80 + Esai 20 = 100 Poin.`
+                        : `Paket khusus PG/Objektif: Total 100 Poin.`}
+                    </p>
+                  </div>
+                );
+              })()}
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Tingkat Kesukaran</label>
+              <label className="block font-semibold text-slate-700 mb-1">Tingkat Kesukaran (Rasio Bobot)</label>
               <select
                 value={difficulty}
                 onChange={e => setDifficulty(e.target.value as 'mudah' | 'sedang' | 'sukar')}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white outline-none"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white outline-none font-medium"
               >
-                <option value="mudah">Mudah</option>
-                <option value="sedang">Sedang</option>
-                <option value="sukar">Sukar</option>
+                <option value="mudah">Mudah (Rasio 1×)</option>
+                <option value="sedang">Sedang (Rasio 1.5×)</option>
+                <option value="sukar">Sukar / Sulit (Rasio 2×)</option>
               </select>
+              <p className="text-[10px] text-slate-500 mt-1">
+                Bobot seluruh soal di kelas ini otomatis dihitung ulang agar total tepat 100.
+              </p>
             </div>
           </div>
 
