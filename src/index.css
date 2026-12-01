@@ -101,4 +101,39 @@
     box-shadow: none !important;
     border-color: #000000 !important;
   }
+
+  /* Dedicated Clean Print Mode for Official Rekap Nilai Report */
+  body.cbt-report-print-active > #root {
+    display: none !important;
+  }
+
+  body.cbt-report-print-active > .cbt-print-report-portal {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .cbt-report-table thead {
+    display: table-header-group;
+  }
+
+  .cbt-report-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .cbt-report-signature {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
 }
+
+/* Hide dedicated print report portal on normal screen view */
+.cbt-print-report-portal {
+  display: none;
+}
+

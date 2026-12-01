@@ -58,7 +58,14 @@ import { QuestionEditorModal } from '../common/QuestionEditorModal';
 import { ResetExamResultsModal } from '../common/ResetExamResultsModal';
 import { MathTextRenderer } from '../common/MathTextRenderer';
 import { ExportExamResultsModal } from '../common/ExportExamResultsModal';
-import { exportExamResultsToCSV, getFilteredResultRows } from '../../utils/exportExamResults';
+import {
+  exportExamResultsToXLSX,
+  getFilteredResultRows,
+  resolveSubjectTeacher,
+  buildExportFilename,
+  getClassFilterLabel,
+  formatKkmDisplay
+} from '../../utils/exportExamResults';
 import { 
   QUESTION_CLASS_GROUPS, 
   isQuestionMatchingClass, 
@@ -260,11 +267,39 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [selectedQIds, setSelectedQIds] = useState<string[]>([]);
 
-  // Export Results Modal State
+  // Export Results Modal & Rekap Nilai Filter State (wajib 1 mata pelajaran spesifik)
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
-  const [resultsSubjectFilter, setResultsSubjectFilter] = useState<string>('all');
+  const [resultsSubjectFilter, setResultsSubjectFilter] = useState<string>(
+    () => subjects[0]?.id || 'sbj-mat'
+  );
+  const [resultsKkm, setResultsKkm] = useState<number>(() => {
+    const firstSubId = subjects[0]?.id || 'sbj-mat';
+    return exams.find(e => e.subjectId === firstSubId)?.kkm ?? 75;
+  });
+  const [resultsTeacherName, setResultsTeacherName] = useState<string>(() => {
+    const firstSubId = subjects[0]?.id || 'sbj-mat';
+    return resolveSubjectTeacher(firstSubId, subjects, teachers, schoolSetting).name;
+  });
+  const [resultsTeacherNip, setResultsTeacherNip] = useState<string>(() => {
+    const firstSubId = subjects[0]?.id || 'sbj-mat';
+    return resolveSubjectTeacher(firstSubId, subjects, teachers, schoolSetting).nip;
+  });
+
+  const handleResultsSubjectChange = (newSubjectId: string) => {
+    setResultsSubjectFilter(newSubjectId);
+    const matchedExam = exams.find(e => e.subjectId === newSubjectId);
+    setResultsKkm(matchedExam?.kkm ?? 75);
+    const resolvedTeacher = resolveSubjectTeacher(newSubjectId, subjects, teachers, schoolSetting);
+    setResultsTeacherName(resolvedTeacher.name);
+    setResultsTeacherNip(resolvedTeacher.nip);
+  };
 
   const handleDirectExportResults = () => {
+    const effectiveSubId =
+      resultsSubjectFilter && resultsSubjectFilter !== 'all'
+        ? resultsSubjectFilter
+        : subjects[0]?.id || 'sbj-mat';
+    const subjectObj = subjects.find(s => s.id === effectiveSubId);
     const rows = getFilteredResultRows(
       sessions,
       exams,
@@ -272,20 +307,35 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       subjects,
       classes,
       {
-        subjectId: resultsSubjectFilter,
+        subjectId: effectiveSubId,
         classId: selectedClassFilter,
-        statusFilter: 'all'
+        statusFilter: 'all',
+        kkmOverride: resultsKkm,
+        includeUnstartedEnrolledStudents: true
       }
     );
-    const subName = resultsSubjectFilter === 'all' 
-      ? 'Semua_Mapel' 
-      : subjects.find(s => s.id === resultsSubjectFilter)?.name?.replace(/[^a-zA-Z0-9]/g, '_') || 'Mapel';
-    const clsName = selectedClassFilter === 'all' 
-      ? 'Semua_Kelas' 
-      : selectedClassFilter === 'cls-8' 
-        ? 'Kelas_VIII' 
-        : `Kelas_${classes.find(c => c.id === selectedClassFilter)?.name?.replace(/[^a-zA-Z0-9]/g, '_') || selectedClassFilter}`;
-    exportExamResultsToCSV(rows, `Rekap_Nilai_CBT_SMPN12_${subName}_${clsName}`);
+    const fallbackTeacher = resolveSubjectTeacher(effectiveSubId, subjects, teachers, schoolSetting);
+    const filename = buildExportFilename(subjectObj, selectedClassFilter, classes, 'xlsx');
+    exportExamResultsToXLSX(
+      rows,
+      {
+        schoolName: schoolSetting?.name || 'SMP NEGERI 12 BANJARBARU',
+        npsn: schoolSetting?.npsn || '30304612',
+        schoolAddress:
+          schoolSetting?.address ||
+          'Jl. Panglima Batur Barat No. 12, Kel. Loktabat Utara, Kota Banjarbaru, Kalimantan Selatan',
+        academicYear: schoolSetting?.academicYear || '2026/2027',
+        semester: schoolSetting?.semester || 'Ganjil',
+        subjectName: subjectObj?.name || 'Mata Pelajaran',
+        subjectCode: subjectObj?.code,
+        classLabel: getClassFilterLabel(selectedClassFilter, classes),
+        kkm: resultsKkm,
+        teacherName: resultsTeacherName.trim() || fallbackTeacher.name,
+        teacherNip: resultsTeacherNip.trim() || fallbackTeacher.nip,
+        printedAt: new Date().toLocaleString('id-ID')
+      },
+      filename
+    );
   };
 
   useEffect(() => {
@@ -2300,50 +2350,33 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 
       {/* TAB 6: REKAP NILAI */}
       {activeTab === 'results' && (() => {
-        const isMatchingClass = (s: StudentExamSession) => {
-          if (selectedClassFilter === 'all') return true;
-          if (selectedClassFilter === 'cls-8') {
-            return s.classId === 'cls-2' || s.classId === 'cls-3' || s.className.includes('VIII') || s.classId === 'cls-8';
+        const effectiveSubId =
+          resultsSubjectFilter && resultsSubjectFilter !== 'all'
+            ? resultsSubjectFilter
+            : subjects[0]?.id || 'sbj-mat';
+        const activeSubjectObj = subjects.find(s => s.id === effectiveSubId);
+        const resultRows = getFilteredResultRows(
+          sessions,
+          exams,
+          students,
+          subjects,
+          classes,
+          {
+            subjectId: effectiveSubId,
+            classId: selectedClassFilter,
+            statusFilter: 'all',
+            kkmOverride: resultsKkm,
+            includeUnstartedEnrolledStudents: true
           }
-          return s.classId === selectedClassFilter;
-        };
+        );
 
-        const isMatchingSubject = (s: StudentExamSession) => {
-          if (resultsSubjectFilter === 'all') return true;
-          const ex = exams.find(e => e.id === s.examId);
-          if (ex) return ex.subjectId === resultsSubjectFilter;
-          const targetSubj = subjects.find(sub => sub.id === resultsSubjectFilter);
-          if (targetSubj && s.examTitle) {
-            return s.examTitle.toLowerCase().includes(targetSubj.name.toLowerCase());
-          }
-          return false;
-        };
-
-        const getResultPriority = (s: StudentExamSession) => {
-          if (isSessionCompleted(s.status)) return 0;
-          if (s.isLocked || s.status === 'locked') return 1;
-          if (s.status === 'in_progress' || s.finalScore > 0) return 2;
-          return 3;
-        };
-
-        const filteredSessions = sessions
-          .filter(s => isMatchingClass(s) && isMatchingSubject(s))
-          .sort((a, b) => {
-            const pDiff = getResultPriority(a) - getResultPriority(b);
-            if (pDiff !== 0) return pDiff;
-            const hbDiff = (b.lastHeartbeat || 0) - (a.lastHeartbeat || 0);
-            if (hbDiff !== 0) return hbDiff;
-            return a.studentName.localeCompare(b.studentName);
-          });
-
-        const completedSessions = filteredSessions.filter(s => isSessionCompleted(s.status));
-        const passedSessions = completedSessions.filter(s => {
-          const kkm = exams.find(e => e.id === s.examId)?.kkm || 75;
-          return s.finalScore >= kkm;
-        });
-        const avgScore = completedSessions.length > 0 
-          ? Math.round(completedSessions.reduce((acc, curr) => acc + curr.finalScore, 0) / completedSessions.length)
-          : 0;
+        const completedRows = resultRows.filter(r => r.statusCode === 'completed');
+        const passedRows = resultRows.filter(r => r.isPassed);
+        const avgScore =
+          resultRows.length > 0
+            ? Math.round((resultRows.reduce((acc, curr) => acc + curr.finalScore, 0) / resultRows.length) * 10) / 10
+            : 0;
+        const formattedKkm = formatKkmDisplay(resultsKkm);
 
         return (
           <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
@@ -2351,7 +2384,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-bold text-slate-900">
-                    Rekap Hasil Nilai & Ketuntasan KKM
+                    Rekap Hasil Nilai &amp; Ketuntasan KKM — {activeSubjectObj?.name || 'Mata Pelajaran'}
                   </h3>
                   {lastSyncTime && (
                     <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
@@ -2360,7 +2393,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   )}
                 </div>
                 <p className="text-xs text-slate-500">
-                  Nilai siswa yang selesai ujian otomatis masuk dan terkumpul secara real-time di dashboard Operator dan Guru mapel terkait.
+                  Data ditampilkan khusus untuk 1 mata pelajaran terpilih agar tidak tercampur, diurutkan otomatis berdasarkan Kelas lalu Abjad Nama Siswa.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2385,19 +2418,19 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                 </button>
                 <button
                   onClick={handleDirectExportResults}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors shadow-2xs cursor-pointer"
-                  title="Unduh file Microsoft Excel / CSV dengan encoding UTF-8 BOM"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
+                  title={`Unduh Excel resmi (${buildExportFilename(activeSubjectObj, selectedClassFilter, classes, 'xlsx')})`}
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Ekspor Excel (CSV)</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Download Excel (.xlsx)</span>
                 </button>
                 <button
                   onClick={() => setShowExportModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shadow-2xs cursor-pointer"
-                  title="Pratinjau Leger Nilai resmi berkop sekolah dan cetak PDF"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
+                  title="Buka pratinjau laporan resmi berkop SMPN 12 Banjarbaru dan cetak / simpan PDF"
                 >
-                  <Printer className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Cetak Leger / PDF</span>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak / Simpan PDF</span>
                 </button>
               </div>
             </div>
@@ -2422,57 +2455,118 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               </div>
             )}
 
-            {/* Quick Metrics & Class/Subject Filter */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-slate-600">Mata Pelajaran:</span>
+            {/* Mandatory Subject Filter, Class Filter, KKM, & Auto-filled Teacher Info */}
+            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Pilih Mata Pelajaran (Wajib)
+                  </label>
                   <select
-                    value={resultsSubjectFilter}
-                    onChange={e => setResultsSubjectFilter(e.target.value)}
-                    className="px-2.5 py-1 text-xs border border-slate-300 rounded-md bg-white outline-none font-medium"
+                    value={effectiveSubId}
+                    onChange={e => handleResultsSubjectChange(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-semibold text-slate-900 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
                   >
-                    <option value="all">Semua Mata Pelajaran</option>
                     {subjects.map(sub => (
-                      <option key={sub.id} value={sub.id}>{sub.name} ({sub.code})</option>
+                      <option key={sub.id} value={sub.id}>
+                        {sub.name} ({sub.code})
+                      </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-slate-600">Filter Rombel:</span>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Pilih Kelas / Rombel
+                  </label>
                   <select
                     value={selectedClassFilter}
                     onChange={e => setSelectedClassFilter(e.target.value)}
-                    className="px-2.5 py-1 text-xs border border-slate-300 rounded-md bg-white outline-none font-medium"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-medium text-slate-800 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
                   >
-                    <option value="all">Semua Rombel ({sessions.length} Sesi)</option>
-                    <option value="cls-8">Kelas VIII (Gabungan VIII-A & VIII-B)</option>
+                    <option value="all">Semua Kelas</option>
+                    <option value="cls-8">Kelas VIII (VIII-A &amp; VIII-B)</option>
                     {classes.map(c => (
-                      <option key={c.id} value={c.id}>Kelas {c.name}</option>
+                      <option key={c.id} value={c.id}>
+                        Kelas {c.name}
+                      </option>
                     ))}
                   </select>
                 </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Kriteria Ketuntasan (KKM)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={resultsKkm}
+                    onChange={e => {
+                      const val = parseFloat(e.target.value);
+                      setResultsKkm(Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : 75);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-700 border border-slate-300 rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Nama Guru Pengampu
+                  </label>
+                  <input
+                    type="text"
+                    value={resultsTeacherName}
+                    onChange={e => setResultsTeacherName(e.target.value)}
+                    placeholder="Otomatis sesuai mapel"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-medium text-slate-900 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    NIP Guru Pengampu
+                  </label>
+                  <input
+                    type="text"
+                    value={resultsTeacherNip}
+                    onChange={e => setResultsTeacherNip(e.target.value)}
+                    placeholder="NIP Guru"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white outline-none text-slate-800 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                  />
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-4 text-xs">
-                <div>
-                  <span className="text-slate-500">Selesai:</span>{' '}
-                  <span className="font-bold text-slate-800 font-mono">{completedSessions.length}/{filteredSessions.length}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Tuntas (≥KKM):</span>{' '}
-                  <span className="font-bold text-emerald-700 font-mono">{passedSessions.length}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Belum Tuntas:</span>{' '}
-                  <span className="font-bold text-rose-600 font-mono">
-                    {Math.max(0, completedSessions.length - passedSessions.length)}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80 text-xs">
+                <div className="text-slate-500">
+                  File ekspor:{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {buildExportFilename(activeSubjectObj, selectedClassFilter, classes, 'xlsx')}
                   </span>
                 </div>
-                <div>
-                  <span className="text-slate-500">Rata-rata:</span>{' '}
-                  <span className="font-bold text-blue-700 font-mono">{avgScore}</span>
+                <div className="flex flex-wrap items-center gap-4">
+                  <div>
+                    <span className="text-slate-500">Selesai:</span>{' '}
+                    <span className="font-bold text-slate-800 font-mono">
+                      {completedRows.length}/{resultRows.length}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Tuntas (&ge;{formattedKkm}):</span>{' '}
+                    <span className="font-bold text-emerald-700 font-mono">{passedRows.length}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Belum Tuntas:</span>{' '}
+                    <span className="font-bold text-rose-600 font-mono">
+                      {Math.max(0, resultRows.length - passedRows.length)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Rata-rata:</span>{' '}
+                    <span className="font-bold text-blue-700 font-mono">{avgScore}</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2481,100 +2575,92 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                    <th className="py-2.5 px-2.5 font-semibold text-center w-10">No</th>
                     <th className="py-2.5 px-3 font-semibold">NIS</th>
                     <th className="py-2.5 px-3 font-semibold">Nama Siswa</th>
-                    <th className="py-2.5 px-3 font-semibold">Kelas</th>
-                    <th className="py-2.5 px-3 font-semibold">Mata Pelajaran</th>
-                    <th className="py-2.5 px-3 font-semibold">Status Ujian</th>
-                    <th className="py-2.5 px-3 font-semibold">Skor Otomatis</th>
-                    <th className="py-2.5 px-3 font-semibold">Skor Uraian</th>
-                    <th className="py-2.5 px-3 font-semibold">Nilai Akhir</th>
-                    <th className="py-2.5 px-3 font-semibold">Status KKM</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Aksi Reset</th>
+                    <th className="py-2.5 px-2 font-semibold text-center">L/P</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Kelas</th>
+                    <th className="py-2.5 px-2.5 font-semibold text-center">PG/Obj</th>
+                    <th className="py-2.5 px-2.5 font-semibold text-center">Uraian</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Nilai</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Ketuntasan</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Status Pengerjaan</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredSessions.length === 0 ? (
+                  {resultRows.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-8 text-center text-slate-500 italic">
-                        Tidak ada siswa yang cocok dengan filter yang dipilih.
+                      <td colSpan={11} className="py-8 text-center text-slate-500 italic">
+                        Tidak ada siswa yang cocok dengan mata pelajaran dan kelas yang dipilih.
                       </td>
                     </tr>
                   ) : (
-                    filteredSessions.map(s => {
-                      const ex = exams.find(e => e.id === s.examId);
-                      const kkm = ex?.kkm || 75;
-                      const isDone = isSessionCompleted(s.status);
-                      const isLockedFlag = s.isLocked || s.status === 'locked';
-                      const subjectDisplay = ex?.subjectName || s.examTitle || 'Umum';
-                      const examSubTitle = ex?.title && ex.title !== subjectDisplay ? ex.title : '';
-
-                      return (
-                        <tr key={`${s.nis}_${s.examId}_${s.id}`} className={`hover:bg-slate-50/60 ${isDone ? 'bg-emerald-50/20' : isLockedFlag ? 'bg-rose-50/30' : ''}`}>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.nis}</td>
-                          <td className="py-2 px-3 font-medium text-slate-900">{s.studentName}</td>
-                          <td className="py-2 px-3 text-slate-600">{s.className}</td>
-                          <td className="py-2 px-3 text-slate-700">
-                            <span
-                              title={examSubTitle || subjectDisplay}
-                              className="inline-block text-[11px] font-medium bg-indigo-50 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded"
-                            >
-                              {subjectDisplay}
+                    resultRows.map(r => (
+                      <tr
+                        key={`${r.nis}_${r.subjectId}_${r.no}`}
+                        className={`hover:bg-slate-50/60 ${
+                          r.statusCode === 'completed'
+                            ? 'bg-emerald-50/20'
+                            : r.statusCode === 'locked'
+                              ? 'bg-rose-50/30'
+                              : ''
+                        }`}
+                      >
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-500">{r.no}</td>
+                        <td className="py-2 px-3 font-mono text-slate-700">{r.nis}</td>
+                        <td className="py-2 px-3 font-medium text-slate-900">{r.studentName}</td>
+                        <td className="py-2 px-2 text-center text-slate-600">{r.gender}</td>
+                        <td className="py-2 px-3 text-center text-slate-700 font-medium">{r.className}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scorePg}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scoreEssay}</td>
+                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{r.finalScore}</td>
+                        <td className="py-2 px-3 text-center">
+                          {r.isPassed ? (
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                              TUNTAS
                             </span>
-                            {examSubTitle && (
-                              <span className="block text-[10px] text-slate-400 mt-0.5 truncate max-w-[190px]" title={examSubTitle}>
-                                {examSubTitle}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3">
-                            {isDone ? (
-                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                                Selesai
-                              </span>
-                            ) : isLockedFlag ? (
-                              <span className="text-[10px] font-bold text-rose-700 bg-rose-100 border border-rose-200 px-1.5 py-0.5 rounded">
-                                Terkunci
-                              </span>
-                            ) : s.status === 'in_progress' ? (
-                              <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
-                                Mengerjakan
-                              </span>
-                            ) : (
-                              <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">
-                                Belum Ujian
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.scorePg}</td>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.scoreEssay}</td>
-                          <td className="py-2 px-3 font-mono font-bold text-blue-700">{s.finalScore}</td>
-                          <td className="py-2 px-3">
-                            {!isDone && s.finalScore === 0 ? (
-                              <span className="text-[10px] text-slate-400">-</span>
-                            ) : s.finalScore >= kkm ? (
-                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                                TUNTAS
-                              </span>
-                            ) : (
-                              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
-                                BELUM TUNTAS
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right">
+                          ) : (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                              BELUM TUNTAS
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center">
+                          {r.statusCode === 'completed' ? (
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : r.statusCode === 'locked' ? (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-100 border border-rose-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : r.statusCode === 'in_progress' ? (
+                            <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          {r.rawSession ? (
                             <button
-                              onClick={() => handleOpenResetSingle(s)}
+                              onClick={() => handleOpenResetSingle(r.rawSession!)}
                               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
                               title="Reset hasil atau akun siswa ini agar bisa ujian ulang"
                             >
                               <RotateCcw className="w-3 h-3 text-rose-600" />
-                              <span>Reset Akun</span>
+                              <span>Reset</span>
                             </button>
-                          </td>
-                        </tr>
-                      );
-                    })
+                          ) : (
+                            <span className="text-[10px] text-slate-400">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>
@@ -3200,10 +3286,14 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           students={students}
           subjects={subjects}
           classes={classes}
+          teachers={teachers}
           schoolSetting={schoolSetting}
           isOperator={true}
           initialSubjectId={resultsSubjectFilter}
           initialClassId={selectedClassFilter}
+          initialKkm={resultsKkm}
+          initialTeacherName={resultsTeacherName}
+          initialTeacherNip={resultsTeacherNip}
         />
       )}
     </div>

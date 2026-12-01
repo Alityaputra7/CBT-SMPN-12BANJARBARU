@@ -41,7 +41,13 @@ import { QuestionImportModal } from '../common/QuestionImportModal';
 import { QuestionEditorModal } from '../common/QuestionEditorModal';
 import { ResetExamResultsModal } from '../common/ResetExamResultsModal';
 import { ExportExamResultsModal } from '../common/ExportExamResultsModal';
-import { exportExamResultsToCSV, getFilteredResultRows } from '../../utils/exportExamResults';
+import {
+  exportExamResultsToXLSX,
+  getFilteredResultRows,
+  buildExportFilename,
+  getClassFilterLabel,
+  formatKkmDisplay
+} from '../../utils/exportExamResults';
 import { 
   QUESTION_CLASS_GROUPS, 
   isQuestionMatchingClass, 
@@ -113,6 +119,18 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
     effectiveTeacherSubjects[0]?.id || 'sbj-mat'
   );
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
+  const [resultsKkm, setResultsKkm] = useState<number>(() => {
+    const firstSubId = effectiveTeacherSubjects[0]?.id || 'sbj-mat';
+    return exams.find(e => e.subjectId === firstSubId)?.kkm ?? 75;
+  });
+  const [resultsTeacherName, setResultsTeacherName] = useState<string>(teacher.name || '');
+  const [resultsTeacherNip, setResultsTeacherNip] = useState<string>(teacher.usernameOrNip || '-');
+
+  const handleGuruSubjectChange = (newSubId: string) => {
+    setSelectedSubjectFilter(newSubId);
+    const matchedExam = exams.find(e => e.subjectId === newSubId);
+    setResultsKkm(matchedExam?.kkm ?? 75);
+  };
 
   // Question Modals
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
@@ -125,8 +143,13 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
   const [essayGradingScore, setEssayGradingScore] = useState<number>(15);
   const [essayFeedback, setEssayFeedback] = useState<string>('Jawaban dan langkah penyelesaian sudah sangat tepat.');
 
-  // Direct CSV download handler for Guru
-  const handleDirectExportGuruCSV = () => {
+  // Direct native Excel (.xlsx) download handler for Guru
+  const handleDirectExportGuruXLSX = () => {
+    const effectiveSubId =
+      selectedSubjectFilter && selectedSubjectFilter !== 'all'
+        ? selectedSubjectFilter
+        : effectiveTeacherSubjects[0]?.id || 'sbj-mat';
+    const subjectObj = subjects.find(s => s.id === effectiveSubId);
     const rows = getFilteredResultRows(
       sessions,
       exams,
@@ -134,18 +157,34 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
       subjects,
       classes,
       {
-        subjectId: selectedSubjectFilter,
+        subjectId: effectiveSubId,
         classId: selectedClassFilter,
-        statusFilter: 'all'
+        statusFilter: 'all',
+        kkmOverride: resultsKkm,
+        includeUnstartedEnrolledStudents: true
       }
     );
-    const subName = subjects.find(s => s.id === selectedSubjectFilter)?.name?.replace(/[^a-zA-Z0-9]/g, '_') || 'Mapel';
-    const clsName = selectedClassFilter === 'all' 
-      ? 'Semua_Kelas' 
-      : selectedClassFilter === 'cls-8' 
-        ? 'Kelas_VIII' 
-        : `Kelas_${classes.find(c => c.id === selectedClassFilter)?.name?.replace(/[^a-zA-Z0-9]/g, '_') || selectedClassFilter}`;
-    exportExamResultsToCSV(rows, `Rekap_Nilai_CBT_${teacher.name.replace(/[^a-zA-Z0-9]/g, '_')}_${subName}_${clsName}`);
+    const filename = buildExportFilename(subjectObj, selectedClassFilter, classes, 'xlsx');
+    exportExamResultsToXLSX(
+      rows,
+      {
+        schoolName: schoolSetting?.name || 'SMP NEGERI 12 BANJARBARU',
+        npsn: schoolSetting?.npsn || '30304612',
+        schoolAddress:
+          schoolSetting?.address ||
+          'Jl. Panglima Batur Barat No. 12, Kel. Loktabat Utara, Kota Banjarbaru, Kalimantan Selatan',
+        academicYear: schoolSetting?.academicYear || '2026/2027',
+        semester: schoolSetting?.semester || 'Ganjil',
+        subjectName: subjectObj?.name || 'Mata Pelajaran',
+        subjectCode: subjectObj?.code,
+        classLabel: getClassFilterLabel(selectedClassFilter, classes),
+        kkm: resultsKkm,
+        teacherName: resultsTeacherName.trim() || teacher.name,
+        teacherNip: resultsTeacherNip.trim() || teacher.usernameOrNip || '-',
+        printedAt: new Date().toLocaleString('id-ID')
+      },
+      filename
+    );
   };
 
   useEffect(() => {
@@ -1314,20 +1353,20 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <button
-                  onClick={handleDirectExportGuruCSV}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer shadow-2xs"
-                  title="Unduh file Microsoft Excel (.csv)"
+                  onClick={handleDirectExportGuruXLSX}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors cursor-pointer shadow-2xs"
+                  title="Unduh file Microsoft Excel resmi (.xlsx)"
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Ekspor Excel</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Download Excel (.xlsx)</span>
                 </button>
                 <button
                   onClick={() => setShowExportModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer shadow-2xs"
-                  title="Cetak Leger Nilai resmi atau simpan PDF"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer shadow-2xs"
+                  title="Cetak laporan nilai resmi berkop sekolah atau simpan PDF"
                 >
-                  <Printer className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Cetak / PDF</span>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak / Simpan PDF</span>
                 </button>
               </div>
             </div>
@@ -1383,48 +1422,35 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
 
       {/* TAB 5: REKAP & EKSPOR NILAI SISWA */}
       {activeTab === 'results' && (() => {
-        const isMatchingClass = (s: StudentExamSession) => {
-          if (selectedClassFilter === 'all') return true;
-          if (selectedClassFilter === 'cls-8') {
-            return s.classId === 'cls-2' || s.classId === 'cls-3' || s.className.includes('VIII') || s.classId === 'cls-8';
+        const effectiveSubId =
+          selectedSubjectFilter && selectedSubjectFilter !== 'all'
+            ? selectedSubjectFilter
+            : effectiveTeacherSubjects[0]?.id || 'sbj-mat';
+        const activeSubjectObj = subjects.find(s => s.id === effectiveSubId);
+        const currentSubName = activeSubjectObj?.name || 'Mata Pelajaran';
+
+        const resultRows = getFilteredResultRows(
+          sessions,
+          exams,
+          students,
+          subjects,
+          classes,
+          {
+            subjectId: effectiveSubId,
+            classId: selectedClassFilter,
+            statusFilter: 'all',
+            kkmOverride: resultsKkm,
+            includeUnstartedEnrolledStudents: true
           }
-          return s.classId === selectedClassFilter;
-        };
+        );
 
-        const isMatchingSubject = (s: StudentExamSession) => {
-          const ex = exams.find(e => e.id === s.examId);
-          if (!ex) return false;
-          if (selectedSubjectFilter === 'all') return teacherSubjectIds.includes(ex.subjectId);
-          return ex.subjectId === selectedSubjectFilter;
-        };
-
-        const getResultPriority = (s: StudentExamSession) => {
-          if (isSessionCompleted(s.status)) return 0;
-          if (s.isLocked || s.status === 'locked') return 1;
-          if (s.status === 'in_progress' || s.finalScore > 0) return 2;
-          return 3;
-        };
-
-        const filteredTeacherSessions = sessions
-          .filter(s => isMatchingClass(s) && isMatchingSubject(s))
-          .sort((a, b) => {
-            const pDiff = getResultPriority(a) - getResultPriority(b);
-            if (pDiff !== 0) return pDiff;
-            const hbDiff = (b.lastHeartbeat || 0) - (a.lastHeartbeat || 0);
-            if (hbDiff !== 0) return hbDiff;
-            return a.studentName.localeCompare(b.studentName);
-          });
-
-        const completedTeacherSessions = filteredTeacherSessions.filter(s => isSessionCompleted(s.status));
-        const passedTeacherSessions = completedTeacherSessions.filter(s => {
-          const kkm = exams.find(e => e.id === s.examId)?.kkm || 75;
-          return s.finalScore >= kkm;
-        });
-        const avgTeacherScore = completedTeacherSessions.length > 0 
-          ? Math.round(completedTeacherSessions.reduce((acc, curr) => acc + curr.finalScore, 0) / completedTeacherSessions.length)
-          : 0;
-
-        const currentSubName = subjects.find(s => s.id === selectedSubjectFilter)?.name || 'Mata Pelajaran';
+        const completedRows = resultRows.filter(r => r.statusCode === 'completed');
+        const passedRows = resultRows.filter(r => r.isPassed);
+        const avgTeacherScore =
+          resultRows.length > 0
+            ? Math.round((resultRows.reduce((acc, curr) => acc + curr.finalScore, 0) / resultRows.length) * 10) / 10
+            : 0;
+        const formattedKkm = formatKkmDisplay(resultsKkm);
 
         return (
           <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
@@ -1432,7 +1458,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-base font-bold text-slate-900">
-                    Rekapitulasi Nilai & Ketuntasan Siswa ({currentSubName})
+                    Rekapitulasi Nilai &amp; Ketuntasan Siswa — {currentSubName}
                   </h3>
                   {lastSyncTime && (
                     <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
@@ -1441,7 +1467,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                   )}
                 </div>
                 <p className="text-xs text-slate-500">
-                  Nilai siswa yang selesai mengerjakan ulangan {currentSubName} langsung masuk dan terkumpul secara real-time di sini dan di Operator.
+                  Menampilkan hasil khusus mata pelajaran {currentSubName}, diurutkan otomatis berdasarkan Kelas lalu Abjad Nama Siswa.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1454,74 +1480,134 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                   Reset Hasil Kelas
                 </button>
                 <button
-                  onClick={handleDirectExportGuruCSV}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors shadow-2xs cursor-pointer"
-                  title="Unduh file Microsoft Excel / CSV UTF-8 BOM"
+                  onClick={handleDirectExportGuruXLSX}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
+                  title={`Unduh Excel resmi (${buildExportFilename(activeSubjectObj, selectedClassFilter, classes, 'xlsx')})`}
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Ekspor Excel (CSV)</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Download Excel (.xlsx)</span>
                 </button>
                 <button
                   onClick={() => setShowExportModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shadow-2xs cursor-pointer"
-                  title="Cetak Leger Nilai resmi berkop sekolah atau simpan PDF"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
+                  title="Pratinjau laporan resmi berkop SMPN 12 Banjarbaru dan cetak / simpan PDF"
                 >
-                  <Printer className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Cetak Leger / PDF</span>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak / Simpan PDF</span>
                 </button>
               </div>
             </div>
 
-            {/* Filters & Statistics */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-slate-600">Mata Pelajaran (Diampu):</span>
+            {/* Filters, KKM, & Teacher Metadata */}
+            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Mata Pelajaran (Wajib)
+                  </label>
                   <select
-                    value={selectedSubjectFilter}
-                    onChange={e => setSelectedSubjectFilter(e.target.value)}
-                    className="px-2.5 py-1 text-xs border border-slate-300 rounded-md bg-white outline-none font-medium"
+                    value={effectiveSubId}
+                    onChange={e => handleGuruSubjectChange(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-semibold text-slate-900"
                   >
                     {effectiveTeacherSubjects.map(sub => (
-                      <option key={sub.id} value={sub.id}>{sub.name} ({sub.code})</option>
+                      <option key={sub.id} value={sub.id}>
+                        {sub.name} ({sub.code})
+                      </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-slate-600">Filter Rombel:</span>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Pilih Kelas / Rombel
+                  </label>
                   <select
                     value={selectedClassFilter}
                     onChange={e => setSelectedClassFilter(e.target.value)}
-                    className="px-2.5 py-1 text-xs border border-slate-300 rounded-md bg-white outline-none font-medium"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-medium text-slate-800"
                   >
-                    <option value="all">Semua Rombel ({teacherSessions.length} Sesi)</option>
-                    <option value="cls-8">Kelas VIII (Gabungan VIII-A & VIII-B)</option>
+                    <option value="all">Semua Kelas</option>
+                    <option value="cls-8">Kelas VIII (VIII-A &amp; VIII-B)</option>
                     {classes.map(c => (
-                      <option key={c.id} value={c.id}>Kelas {c.name}</option>
+                      <option key={c.id} value={c.id}>
+                        Kelas {c.name}
+                      </option>
                     ))}
                   </select>
                 </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Kriteria Ketuntasan (KKM)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={resultsKkm}
+                    onChange={e => {
+                      const val = parseFloat(e.target.value);
+                      setResultsKkm(Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : 75);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-700 border border-slate-300 rounded-lg bg-white outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    Nama Guru Pengampu
+                  </label>
+                  <input
+                    type="text"
+                    value={resultsTeacherName}
+                    onChange={e => setResultsTeacherName(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none font-medium text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1">
+                    NIP Guru
+                  </label>
+                  <input
+                    type="text"
+                    value={resultsTeacherNip}
+                    onChange={e => setResultsTeacherNip(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white outline-none text-slate-800"
+                  />
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-4 text-xs">
-                <div>
-                  <span className="text-slate-500">Selesai:</span>{' '}
-                  <span className="font-bold text-slate-800 font-mono">{completedTeacherSessions.length}/{filteredTeacherSessions.length}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Tuntas (≥KKM):</span>{' '}
-                  <span className="font-bold text-emerald-700 font-mono">{passedTeacherSessions.length}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Belum Tuntas:</span>{' '}
-                  <span className="font-bold text-rose-600 font-mono">
-                    {Math.max(0, completedTeacherSessions.length - passedTeacherSessions.length)}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80 text-xs">
+                <div className="text-slate-500">
+                  File ekspor:{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {buildExportFilename(activeSubjectObj, selectedClassFilter, classes, 'xlsx')}
                   </span>
                 </div>
-                <div>
-                  <span className="text-slate-500">Rata-rata:</span>{' '}
-                  <span className="font-bold text-blue-700 font-mono">{avgTeacherScore}</span>
+                <div className="flex flex-wrap items-center gap-4">
+                  <div>
+                    <span className="text-slate-500">Selesai:</span>{' '}
+                    <span className="font-bold text-slate-800 font-mono">
+                      {completedRows.length}/{resultRows.length}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Tuntas (&ge;{formattedKkm}):</span>{' '}
+                    <span className="font-bold text-emerald-700 font-mono">{passedRows.length}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Belum Tuntas:</span>{' '}
+                    <span className="font-bold text-rose-600 font-mono">
+                      {Math.max(0, resultRows.length - passedRows.length)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Rata-rata:</span>{' '}
+                    <span className="font-bold text-blue-700 font-mono">{avgTeacherScore}</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1531,84 +1617,92 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                    <th className="py-2.5 px-2.5 font-semibold text-center w-10">No</th>
                     <th className="py-2.5 px-3 font-semibold">NIS</th>
                     <th className="py-2.5 px-3 font-semibold">Nama Siswa</th>
-                    <th className="py-2.5 px-3 font-semibold">Kelas</th>
-                    <th className="py-2.5 px-3 font-semibold">Status Ujian</th>
-                    <th className="py-2.5 px-3 font-semibold">Skor Otomatis (PG)</th>
-                    <th className="py-2.5 px-3 font-semibold">Skor Uraian</th>
-                    <th className="py-2.5 px-3 font-semibold">Nilai Akhir</th>
-                    <th className="py-2.5 px-3 font-semibold">Status KKM</th>
+                    <th className="py-2.5 px-2 font-semibold text-center">L/P</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Kelas</th>
+                    <th className="py-2.5 px-2.5 font-semibold text-center">PG/Obj</th>
+                    <th className="py-2.5 px-2.5 font-semibold text-center">Uraian</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Nilai</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Ketuntasan</th>
+                    <th className="py-2.5 px-3 font-semibold text-center">Status Pengerjaan</th>
                     <th className="py-2.5 px-3 font-semibold text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredTeacherSessions.length === 0 ? (
+                  {resultRows.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-500 italic">
-                        Belum ada siswa yang tercatat mengerjakan {currentSubName} pada filter ini. Nilai akan muncul otomatis saat siswa mengerjakan atau selesai ujian.
+                      <td colSpan={11} className="py-8 text-center text-slate-500 italic">
+                        Belum ada siswa pada filter mata pelajaran {currentSubName} dan kelas ini.
                       </td>
                     </tr>
                   ) : (
-                    filteredTeacherSessions.map(s => {
-                      const ex = exams.find(e => e.id === s.examId);
-                      const kkm = ex?.kkm || 75;
-                      const isDone = isSessionCompleted(s.status);
-                      const isLockedFlag = s.isLocked || s.status === 'locked';
-
-                      return (
-                        <tr key={s.id} className={`hover:bg-slate-50/60 ${isDone ? 'bg-emerald-50/20' : isLockedFlag ? 'bg-rose-50/30' : ''}`}>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.nis}</td>
-                          <td className="py-2 px-3 font-medium text-slate-900">{s.studentName}</td>
-                          <td className="py-2 px-3 text-slate-600">{s.className}</td>
-                          <td className="py-2 px-3">
-                            {isDone ? (
-                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                                Selesai
-                              </span>
-                            ) : isLockedFlag ? (
-                              <span className="text-[10px] font-bold text-rose-700 bg-rose-100 border border-rose-200 px-1.5 py-0.5 rounded">
-                                Terkunci
-                              </span>
-                            ) : s.status === 'in_progress' ? (
-                              <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
-                                Mengerjakan
-                              </span>
-                            ) : (
-                              <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">
-                                Belum Ujian
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.scorePg}</td>
-                          <td className="py-2 px-3 font-mono text-slate-700">{s.scoreEssay}</td>
-                          <td className="py-2 px-3 font-mono font-bold text-blue-700">{s.finalScore}</td>
-                          <td className="py-2 px-3">
-                            {!isDone && s.finalScore === 0 ? (
-                              <span className="text-[10px] text-slate-400">-</span>
-                            ) : s.finalScore >= kkm ? (
-                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                                TUNTAS
-                              </span>
-                            ) : (
-                              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
-                                BELUM TUNTAS
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right">
+                    resultRows.map(r => (
+                      <tr
+                        key={`${r.nis}_${r.subjectId}_${r.no}`}
+                        className={`hover:bg-slate-50/60 ${
+                          r.statusCode === 'completed'
+                            ? 'bg-emerald-50/20'
+                            : r.statusCode === 'locked'
+                              ? 'bg-rose-50/30'
+                              : ''
+                        }`}
+                      >
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-500">{r.no}</td>
+                        <td className="py-2 px-3 font-mono text-slate-700">{r.nis}</td>
+                        <td className="py-2 px-3 font-medium text-slate-900">{r.studentName}</td>
+                        <td className="py-2 px-2 text-center text-slate-600">{r.gender}</td>
+                        <td className="py-2 px-3 text-center text-slate-700 font-medium">{r.className}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scorePg}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scoreEssay}</td>
+                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{r.finalScore}</td>
+                        <td className="py-2 px-3 text-center">
+                          {r.isPassed ? (
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                              TUNTAS
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                              BELUM TUNTAS
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center">
+                          {r.statusCode === 'completed' ? (
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : r.statusCode === 'locked' ? (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-100 border border-rose-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : r.statusCode === 'in_progress' ? (
+                            <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                              {r.statusLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          {r.rawSession ? (
                             <button
-                              onClick={() => handleOpenResetSingle(s)}
+                              onClick={() => handleOpenResetSingle(r.rawSession!)}
                               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
                               title="Reset akun atau hasil ujian siswa ini"
                             >
                               <RotateCcw className="w-3 h-3 text-rose-600" />
-                              <span>Reset Akun</span>
+                              <span>Reset</span>
                             </button>
-                          </td>
-                        </tr>
-                      );
-                    })
+                          ) : (
+                            <span className="text-[10px] text-slate-400">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>
@@ -1781,11 +1875,15 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
           students={students}
           subjects={effectiveTeacherSubjects}
           classes={classes}
+          teachers={[teacher]}
           schoolSetting={schoolSetting}
           currentTeacher={teacher}
           isOperator={false}
           initialSubjectId={selectedSubjectFilter}
           initialClassId={selectedClassFilter}
+          initialKkm={resultsKkm}
+          initialTeacherName={resultsTeacherName}
+          initialTeacherNip={resultsTeacherNip}
         />
       )}
     </div>
