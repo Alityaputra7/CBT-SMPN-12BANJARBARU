@@ -448,11 +448,16 @@ function buildCompactAnswersJson(
       ans !== null &&
       ans !== '' &&
       (!Array.isArray(ans) || ans.length > 0);
-    if (!hasValue && !entry.isDoubtful) return;
+    const hasScore =
+      entry.scoreObtained !== undefined &&
+      entry.scoreObtained !== null &&
+      Number.isFinite(Number(entry.scoreObtained));
+    if (!hasValue && !entry.isDoubtful && !hasScore) return;
     compact[qId] = {
       answer: typeof ans === 'string' ? ans : Array.isArray(ans) ? ans : '',
       isDoubtful: Boolean(entry.isDoubtful),
       updatedAt: Number(entry.updatedAt || Date.now()),
+      ...(hasScore ? { scoreObtained: roundNumericScore(entry.scoreObtained) } : {}),
     };
   });
   return compact;

@@ -530,61 +530,8 @@ export function computeWeightedScore(
 
   objectiveQs.forEach(q => {
     const studentAns = answers?.[q.id]?.answer;
-    if (studentAns === undefined || studentAns === null || studentAns === '') return;
-
-    const qPoints = Math.max(0, Number(q.points) || 0);
-    if (qPoints <= 0) return;
-
-    if (q.type === 'pg' && Array.isArray(q.correctAnswers)) {
-      if (studentAns === q.correctAnswers[0]) {
-        rawPgTotal += qPoints;
-      }
-    } else if (q.type === 'benar_salah' && q.statements && q.statements.length > 0) {
-      try {
-        const map: Record<string, string> =
-          typeof studentAns === 'string' && studentAns.startsWith('{') ? JSON.parse(studentAns) : {};
-        let matches = 0;
-        q.statements.forEach(st => {
-          if (map[st.id] === st.correctAnswer) matches++;
-        });
-        rawPgTotal += roundScore2((matches / q.statements.length) * qPoints);
-      } catch {
-        // ignore invalid JSON
-      }
-    } else if (q.type === 'benar_salah' && Array.isArray(q.correctAnswers)) {
-      if (studentAns === q.correctAnswers[0]) {
-        rawPgTotal += qPoints;
-      }
-    } else if (q.type === 'isian' && q.correctAnswerText) {
-      if (
-        typeof studentAns === 'string' &&
-        studentAns.trim().toLowerCase() === q.correctAnswerText.trim().toLowerCase()
-      ) {
-        rawPgTotal += qPoints;
-      }
-    } else if (
-      q.type === 'pg_kompleks' &&
-      Array.isArray(q.correctAnswers) &&
-      Array.isArray(studentAns)
-    ) {
-      const sortedCorrect = [...q.correctAnswers].sort().join(',');
-      const sortedStudent = [...studentAns].sort().join(',');
-      if (sortedCorrect === sortedStudent) {
-        rawPgTotal += qPoints;
-      }
-    } else if (q.type === 'mencocokkan' && q.matchingPairs && q.matchingPairs.length > 0) {
-      try {
-        const map: Record<string, string> =
-          typeof studentAns === 'string' && studentAns.startsWith('{') ? JSON.parse(studentAns) : {};
-        let matches = 0;
-        q.matchingPairs.forEach(p => {
-          if (map[p.id] === p.rightText) matches++;
-        });
-        rawPgTotal += roundScore2((matches / q.matchingPairs.length) * qPoints);
-      } catch {
-        // ignore invalid JSON
-      }
-    }
+    const breakdown = calculateQuestionScore(q, studentAns);
+    rawPgTotal += breakdown.score;
   });
 
   const scorePg = roundScore2(Math.max(0, Math.min(maxScorePg, rawPgTotal)));
@@ -601,6 +548,381 @@ export function computeWeightedScore(
     maxScorePg,
     maxScoreEssay,
     maxTotalScore
+  };
+}
+
+export interface QuestionScoreBreakdown {
+  score: number;
+  maxPoints: number;
+  status: 'correct' | 'partial' | 'wrong' | 'unanswered' | 'manual';
+  correctCount: number;
+  wrongCount: number;
+  totalExpected: number;
+  detailLabel: string;
+}
+
+function normalizeComplexAnswerList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return Array.from(
+      new Set(
+        raw
+          .map(item => String(item ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return Array.from(
+            new Set(
+              parsed
+                .map(item => String(item ?? '').trim())
+                .filter(Boolean)
+            )
+          );
+        }
+      } catch {
+        // fallback to comma-separated parsing
+      }
+    }
+    return Array.from(
+      new Set(
+        trimmed
+          .split(',')
+          .map(item => item.trim())
+          .filter(Boolean)
+      )
+    );
+  }
+  return [];
+}
+
+function parsePairAnswerMap(raw: unknown): Record<string, string> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, string>;
+  }
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, string>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/**
+ * Shared single-question scoring engine supporting Partial Credit (Penilaian Parsial)
+ * across Student Submit, Auto-Submit, Guru Grading, and Operator Recalculation:
+ *
+ * - Menjodohkan (`mencocokkan` / `matching`):
+ *     score = round2((B_benar / N) * P_maks)
+ * - Pilihan Ganda Kompleks (`pg_kompleks` / `complex_mc`):
+ *     score = round2(max(0, (B_benar - S_salah) / K) * P_maks)
+ * - Benar/Salah (multi-statement):
+ *     score = round2((B_benar / N) * P_maks)
+ * - Pilihan Ganda (`pg`), Benar/Salah (tunggal), Isian (`isian`):
+ *     full P_maks on exact match, else 0
+ * - Uraian/Esai (`uraian` / `essay`):
+ *     manual teacher score clamped to [0, P_maks]
+ */
+export function calculateQuestionScore(
+  question: Question,
+  studentAnswer: unknown,
+  manualScoreObtained?: number
+): QuestionScoreBreakdown {
+  const maxPoints = roundScore2(Math.max(0, Number(question.points) || 0));
+  const maxLabel = formatPointsDisplay(maxPoints);
+  const qType = String(question.type || '').toLowerCase().trim();
+
+  // 1. Essay / Uraian (manual grading)
+  if (isEssayQuestion(question)) {
+    const hasManual =
+      manualScoreObtained !== undefined &&
+      manualScoreObtained !== null &&
+      Number.isFinite(Number(manualScoreObtained));
+    const clamped = hasManual
+      ? roundScore2(Math.max(0, Math.min(maxPoints, Number(manualScoreObtained))))
+      : 0;
+    const hasText = typeof studentAnswer === 'string' && studentAnswer.trim().length > 0;
+    return {
+      score: clamped,
+      maxPoints,
+      status: hasManual ? (clamped >= maxPoints && maxPoints > 0 ? 'correct' : clamped > 0 ? 'partial' : 'wrong') : hasText ? 'manual' : 'unanswered',
+      correctCount: 0,
+      wrongCount: 0,
+      totalExpected: 1,
+      detailLabel: hasManual
+        ? `${formatPointsDisplay(clamped)} / ${maxLabel} poin — Dinilai manual oleh guru`
+        : hasText
+          ? `Menunggu koreksi guru (maks. ${maxLabel} poin)`
+          : `0 / ${maxLabel} poin — Belum dijawab`
+    };
+  }
+
+  // 2. Pilihan Ganda Kompleks (`pg_kompleks` / `complex_mc`) — Partial credit with distractor penalty
+  if (qType === 'pg_kompleks' || qType === 'complex_mc') {
+    const correctKeys = Array.from(
+      new Set(
+        (Array.isArray(question.correctAnswers) ? question.correctAnswers : [])
+          .map(k => String(k ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+    const totalExpected = correctKeys.length;
+    const selectedList = normalizeComplexAnswerList(studentAnswer);
+
+    if (selectedList.length === 0) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'unanswered',
+        correctCount: 0,
+        wrongCount: 0,
+        totalExpected,
+        detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+      };
+    }
+
+    if (totalExpected === 0 || maxPoints <= 0) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'wrong',
+        correctCount: 0,
+        wrongCount: selectedList.length,
+        totalExpected,
+        detailLabel: `0 / ${maxLabel} poin — Kunci jawaban belum diatur`
+      };
+    }
+
+    const correctSet = new Set(correctKeys);
+    let correctCount = 0;
+    let wrongCount = 0;
+    selectedList.forEach(choice => {
+      if (correctSet.has(choice)) correctCount++;
+      else wrongCount++;
+    });
+
+    const netRatio = Math.max(0, (correctCount - wrongCount) / totalExpected);
+    const earned = roundScore2(Math.min(maxPoints, netRatio * maxPoints));
+    const status: QuestionScoreBreakdown['status'] =
+      correctCount === totalExpected && wrongCount === 0
+        ? 'correct'
+        : earned > 0
+          ? 'partial'
+          : 'wrong';
+
+    const detailReason =
+      wrongCount > 0
+        ? `${correctCount} dari ${totalExpected} jawaban benar, ${wrongCount} pengecoh salah`
+        : `${correctCount} dari ${totalExpected} jawaban benar`;
+
+    return {
+      score: earned,
+      maxPoints,
+      status,
+      correctCount,
+      wrongCount,
+      totalExpected,
+      detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${detailReason}`
+    };
+  }
+
+  // 3. Menjodohkan / Mencocokkan (`mencocokkan` / `matching`) — Proportional per correct pair
+  if (qType === 'mencocokkan' || qType === 'matching') {
+    const pairs = Array.isArray(question.matchingPairs) ? question.matchingPairs : [];
+    const totalExpected = pairs.length;
+    const answerMap = parsePairAnswerMap(studentAnswer);
+    const answeredKeys = Object.values(answerMap).filter(v => String(v ?? '').trim().length > 0);
+
+    if (answeredKeys.length === 0) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'unanswered',
+        correctCount: 0,
+        wrongCount: 0,
+        totalExpected,
+        detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+      };
+    }
+
+    if (totalExpected === 0 || maxPoints <= 0) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'wrong',
+        correctCount: 0,
+        wrongCount: answeredKeys.length,
+        totalExpected,
+        detailLabel: `0 / ${maxLabel} poin — Pasangan kunci belum diatur`
+      };
+    }
+
+    let correctCount = 0;
+    let wrongCount = 0;
+    pairs.forEach(pair => {
+      const chosen = String(answerMap[pair.id] ?? '').trim();
+      const expected = String(pair.rightText ?? '').trim();
+      if (chosen && chosen === expected) {
+        correctCount++;
+      } else if (chosen) {
+        wrongCount++;
+      }
+    });
+
+    const earned = roundScore2(Math.min(maxPoints, (correctCount / totalExpected) * maxPoints));
+    const status: QuestionScoreBreakdown['status'] =
+      correctCount === totalExpected
+        ? 'correct'
+        : earned > 0
+          ? 'partial'
+          : 'wrong';
+
+    return {
+      score: earned,
+      maxPoints,
+      status,
+      correctCount,
+      wrongCount,
+      totalExpected,
+      detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${correctCount} dari ${totalExpected} pasangan benar`
+    };
+  }
+
+  // 4. Benar / Salah (multi-statement proportional OR single-statement exact)
+  if (qType === 'benar_salah') {
+    if (Array.isArray(question.statements) && question.statements.length > 0) {
+      const statements = question.statements;
+      const totalExpected = statements.length;
+      const answerMap = parsePairAnswerMap(studentAnswer);
+      const answeredCount = Object.values(answerMap).filter(v => String(v ?? '').trim().length > 0).length;
+
+      if (answeredCount === 0) {
+        return {
+          score: 0,
+          maxPoints,
+          status: 'unanswered',
+          correctCount: 0,
+          wrongCount: 0,
+          totalExpected,
+          detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+        };
+      }
+
+      let correctCount = 0;
+      let wrongCount = 0;
+      statements.forEach(st => {
+        const chosen = String(answerMap[st.id] ?? '').trim();
+        if (chosen && chosen === String(st.correctAnswer ?? '').trim()) {
+          correctCount++;
+        } else if (chosen) {
+          wrongCount++;
+        }
+      });
+
+      const earned = roundScore2(Math.min(maxPoints, (correctCount / totalExpected) * maxPoints));
+      const status: QuestionScoreBreakdown['status'] =
+        correctCount === totalExpected ? 'correct' : earned > 0 ? 'partial' : 'wrong';
+
+      return {
+        score: earned,
+        maxPoints,
+        status,
+        correctCount,
+        wrongCount,
+        totalExpected,
+        detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${correctCount} dari ${totalExpected} pernyataan benar`
+      };
+    }
+
+    const ansStr = typeof studentAnswer === 'string' ? studentAnswer.trim() : '';
+    if (!ansStr) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'unanswered',
+        correctCount: 0,
+        wrongCount: 0,
+        totalExpected: 1,
+        detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+      };
+    }
+    const expected = Array.isArray(question.correctAnswers) ? String(question.correctAnswers[0] ?? '').trim() : '';
+    const isCorrect = Boolean(expected) && ansStr === expected;
+    const earned = isCorrect ? maxPoints : 0;
+    return {
+      score: earned,
+      maxPoints,
+      status: isCorrect ? 'correct' : 'wrong',
+      correctCount: isCorrect ? 1 : 0,
+      wrongCount: isCorrect ? 0 : 1,
+      totalExpected: 1,
+      detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${isCorrect ? 'Benar' : 'Salah'}`
+    };
+  }
+
+  // 5. Isian Singkat (`isian`)
+  if (qType === 'isian') {
+    const ansStr = typeof studentAnswer === 'string' ? studentAnswer.trim() : '';
+    if (!ansStr) {
+      return {
+        score: 0,
+        maxPoints,
+        status: 'unanswered',
+        correctCount: 0,
+        wrongCount: 0,
+        totalExpected: 1,
+        detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+      };
+    }
+    const expected = String(question.correctAnswerText ?? '').trim().toLowerCase();
+    const isCorrect = Boolean(expected) && ansStr.toLowerCase() === expected;
+    const earned = isCorrect ? maxPoints : 0;
+    return {
+      score: earned,
+      maxPoints,
+      status: isCorrect ? 'correct' : 'wrong',
+      correctCount: isCorrect ? 1 : 0,
+      wrongCount: isCorrect ? 0 : 1,
+      totalExpected: 1,
+      detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${isCorrect ? 'Jawaban tepat' : 'Jawaban salah'}`
+    };
+  }
+
+  // 6. Pilihan Ganda Tunggal (`pg`)
+  const ansStr = typeof studentAnswer === 'string' ? studentAnswer.trim() : '';
+  if (!ansStr) {
+    return {
+      score: 0,
+      maxPoints,
+      status: 'unanswered',
+      correctCount: 0,
+      wrongCount: 0,
+      totalExpected: 1,
+      detailLabel: `0 / ${maxLabel} poin — Belum dijawab`
+    };
+  }
+  const expected = Array.isArray(question.correctAnswers) ? String(question.correctAnswers[0] ?? '').trim() : '';
+  const isCorrect = Boolean(expected) && ansStr === expected;
+  const earned = isCorrect ? maxPoints : 0;
+  return {
+    score: earned,
+    maxPoints,
+    status: isCorrect ? 'correct' : 'wrong',
+    correctCount: isCorrect ? 1 : 0,
+    wrongCount: isCorrect ? 0 : 1,
+    totalExpected: 1,
+    detailLabel: `${formatPointsDisplay(earned)} / ${maxLabel} poin — ${isCorrect ? 'Benar' : 'Salah'}`
   };
 }
 

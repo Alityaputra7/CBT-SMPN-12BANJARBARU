@@ -46,6 +46,7 @@ import { ResetExamResultsModal } from '../common/ResetExamResultsModal';
 import { ExportExamResultsModal } from '../common/ExportExamResultsModal';
 import { InlineQuestionScoreInput } from '../common/InlineQuestionScoreInput';
 import { BankWeightSummaryBar } from '../common/BankWeightSummaryBar';
+import { StudentAnswerBreakdownModal } from '../common/StudentAnswerBreakdownModal';
 import {
   exportExamResultsToXLSX,
   getFilteredResultRows,
@@ -125,6 +126,7 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
   // Reset Results Modal State
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
   const [resetTargetSession, setResetTargetSession] = useState<StudentExamSession | null>(null);
+  const [breakdownTargetSession, setBreakdownTargetSession] = useState<StudentExamSession | null>(null);
 
   // Export Results Modal State for Guru
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
@@ -1869,9 +1871,9 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                         <td className="py-2 px-3 font-medium text-slate-900">{r.studentName}</td>
                         <td className="py-2 px-2 text-center text-slate-600">{r.gender}</td>
                         <td className="py-2 px-3 text-center text-slate-700 font-medium">{r.className}</td>
-                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scorePg}</td>
-                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{r.scoreEssay}</td>
-                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{r.finalScore}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{formatPointsDisplay(r.scorePg)}</td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-700">{formatPointsDisplay(r.scoreEssay)}</td>
+                        <td className="py-2 px-3 text-center font-mono font-bold text-blue-700">{formatPointsDisplay(r.finalScore)}</td>
                         <td className="py-2 px-3 text-center">
                           {r.isPassed ? (
                             <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
@@ -1904,14 +1906,26 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                         </td>
                         <td className="py-2 px-3 text-right">
                           {r.rawSession ? (
-                            <button
-                              onClick={() => handleOpenResetSingle(r.rawSession!)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
-                              title="Reset akun atau hasil ujian siswa ini"
-                            >
-                              <RotateCcw className="w-3 h-3 text-rose-600" />
-                              <span>Reset</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setBreakdownTargetSession(r.rawSession!)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                                title="Lihat rincian koreksi jawaban & perolehan poin parsial siswa ini"
+                              >
+                                <Eye className="w-3 h-3 text-blue-600" />
+                                <span>Rincian</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenResetSingle(r.rawSession!)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
+                                title="Reset akun atau hasil ujian siswa ini"
+                              >
+                                <RotateCcw className="w-3 h-3 text-rose-600" />
+                                <span>Reset</span>
+                              </button>
+                            </div>
                           ) : (
                             <span className="text-[10px] text-slate-400">-</span>
                           )}
@@ -2087,6 +2101,31 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
           currentExamTitle={exams[0]?.title}
         />
       )}
+
+      {/* Student Answer & Partial-Credit Breakdown Modal for Guru */}
+      {breakdownTargetSession && (() => {
+        const matchedExam = exams.find(e => e.id === breakdownTargetSession.examId) || null;
+        const targetSubId = matchedExam?.subjectId || selectedSubjectFilter;
+        const matchedSub = subjects.find(s => s.id === targetSubId);
+        const sessionQuestions = questionBank.questions.filter(q => {
+          const matchSub =
+            !targetSubId ||
+            q.subjectId === targetSubId ||
+            (matchedExam?.questionBankId && q.bankId === matchedExam.questionBankId);
+          const matchCls = isQuestionMatchingClass(q.classId, q.grade, breakdownTargetSession.classId);
+          return matchSub && matchCls;
+        });
+        return (
+          <StudentAnswerBreakdownModal
+            isOpen={true}
+            onClose={() => setBreakdownTargetSession(null)}
+            session={breakdownTargetSession}
+            questions={sessionQuestions}
+            exam={matchedExam}
+            subjectName={matchedSub?.name || matchedExam?.subjectName}
+          />
+        );
+      })()}
 
       {/* Export & Print Exam Results Modal for Guru */}
       {showExportModal && (
