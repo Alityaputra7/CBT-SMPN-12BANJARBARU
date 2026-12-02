@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Clock, 
   Maximize, 
@@ -88,9 +88,14 @@ import {
 // Screen-off tolerance: phone screen turning off / sleeping <= 3 minutes (180,000 ms) is NOT counted as a violation.
 // Exceeding 3 minutes triggers a violation immediately.
 const SCREEN_OFF_GRACE_MS = 3 * 60 * 1000;
-// Brief delay to distinguish OS power-button / screen-sleep (which fires blur ~50-300ms before visibilityState='hidden')
-// from an active Floating Window / Pop-up View (where visibilityState stays 'visible' and hasFocus() stays false).
-const BLUR_VERIFY_DELAY_MS = 350;
+// Focus verification grace delay (1.5 seconds) on window.blur / !document.hasFocus():
+// Prevents false-positive Floating Window penalties caused by hard/long touch presses on mobile navigation buttons
+// or brief OS touch-callout glitches, while still reliably catching real Floating Windows / overlay apps.
+const BLUR_VERIFY_DELAY_MS = 1500;
+// Internal UI interaction guard window (500 ms) when student taps/presses buttons, options, modals, or inputs.
+const INTERNAL_INTERACTION_GRACE_MS = 500;
+// Suppress false-positive 'context_menu' penalties caused by mobile touch long-press (still blocks menu via preventDefault).
+const TOUCH_CONTEXTMENU_SUPPRESS_MS = 1500;
 
 interface ViewportBaseline {
   width: number;
@@ -104,7 +109,7 @@ function isEditableElementCurrentlyFocused(): boolean {
   const activeEl = document.activeElement;
   if (!activeEl) return false;
   const tag = activeEl.tagName.toLowerCase();
-  return tag === 'textarea' || tag === 'input' || (activeEl as HTMLElement).isContentEditable;
+  return tag === 'textarea' || tag === 'input' || tag === 'select' || (activeEl as HTMLElement).isContentEditable;
 }
 
 function detectSplitScreenViewport(baseline: ViewportBaseline): boolean {
@@ -129,22 +134,22 @@ function detectSplitScreenViewport(baseline: ViewportBaseline): boolean {
   if (curW > baseline.width) baseline.width = curW;
   if (curH > baseline.height) baseline.height = curH;
 
-  // 1. Horizontal shrink (>28% narrower than baseline/screen) — side-by-side Split Screen or resized floating browser
+  // 1. Horizontal shrink (>20% narrower than baseline/screen) — side-by-side Split Screen or resized floating browser
   const refW = Math.min(baseline.width, screenAvailW);
-  if (refW > 0 && curW < refW * 0.72) {
+  if (refW > 0 && curW < refW * 0.8) {
     return true;
   }
 
-  // 2. Vertical OS window shrink (top/bottom Android Split Screen)
+  // 2. Vertical OS window shrink (>20% shorter than available screen — top/bottom Android Split Screen)
   const outerH = window.outerHeight || curH;
   const outerHRatio = screenAvailH > 0 ? outerH / screenAvailH : 1;
-  if (screenAvailH >= 500 && outerHRatio < 0.7) {
+  if (screenAvailH >= 500 && outerHRatio < 0.8) {
     return true;
   }
 
-  // 3. Sudden viewport height collapse (>35%) when NO editable input/textarea is focused
+  // 3. Sudden viewport height collapse (>20%) when NO editable input/textarea/select is focused
   // (excludes Android virtual keyboard sliding up when typing essays/short answers)
-  if (!isEditableElementCurrentlyFocused() && baseline.height >= 450 && curH < baseline.height * 0.65) {
+  if (!isEditableElementCurrentlyFocused() && baseline.height >= 450 && curH < baseline.height * 0.8) {
     return true;
   }
 
@@ -318,6 +323,47 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const focusLostStartedAtRef = useRef<number | null>(null);
   const lastSustainedPenaltyAtRef = useRef<number>(0);
   const isSplitScreenActiveRef = useRef<boolean>(false);
+  // Internal UI interaction guard (500ms) + 1.5s focus-loss grace tracking to eliminate mobile hard-press false positives
+  const isInternalInteractionRef = useRef<boolean>(false);
+  const internalInteractionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTouchInteractionAtRef = useRef<number>(0);
+  const pendingBlurStartedAtRef = useRef<number | null>(null);
+  const cooldownPendingBlurStartedAtRef = useRef<number | null>(null);
+
+  const markInternalInteraction = useCallback(() => {
+    isInternalInteractionRef.current = true;
+    if (internalInteractionTimerRef.current) {
+      clearTimeout(internalInteractionTimerRef.current);
+    }
+    internalInteractionTimerRef.current = setTimeout(() => {
+      isInternalInteractionRef.current = false;
+      internalInteractionTimerRef.current = null;
+    }, INTERNAL_INTERACTION_GRACE_MS);
+  }, []);
+
+  const markTouchInternalInteraction = useCallback(() => {
+    lastTouchInteractionAtRef.current = Date.now();
+    markInternalInteraction();
+  }, [markInternalInteraction]);
+
+  const markPointerInternalInteraction = useCallback(
+    (e: React.PointerEvent) => {
+      if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+        lastTouchInteractionAtRef.current = Date.now();
+      }
+      markInternalInteraction();
+    },
+    [markInternalInteraction]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (internalInteractionTimerRef.current) {
+        clearTimeout(internalInteractionTimerRef.current);
+        internalInteractionTimerRef.current = null;
+      }
+    };
+  }, []);
   const cooldownFocusLostStartedAtRef = useRef<number | null>(null);
   const cooldownLastSustainedPenaltyAtRef = useRef<number>(0);
   const cooldownIsSplitScreenRef = useRef<boolean>(false);
@@ -887,14 +933,25 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const onWindowBlur = () => {
       if (isPageUnloadingRef.current) return;
+      if (cooldownPendingBlurStartedAtRef.current === null && !isInternalInteractionRef.current) {
+        cooldownPendingBlurStartedAtRef.current = Date.now();
+      }
       if (blurCheckTimer) clearTimeout(blurCheckTimer);
       blurCheckTimer = setTimeout(() => {
         blurCheckTimer = null;
         if (isPageUnloadingRef.current) return;
+        if (document.visibilityState === 'hidden') return;
         if (!document.hasFocus()) {
+          if (isInternalInteractionRef.current) {
+            cooldownPendingBlurStartedAtRef.current = Date.now();
+            return;
+          }
+          cooldownPendingBlurStartedAtRef.current = null;
           engageCooldownShield(COOLDOWN_FLOATING_REASON, cooldownIsSplitScreenRef.current);
+        } else {
+          cooldownPendingBlurStartedAtRef.current = null;
         }
-      }, 150);
+      }, BLUR_VERIFY_DELAY_MS);
     };
 
     const onWindowFocus = () => {
@@ -902,6 +959,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         clearTimeout(blurCheckTimer);
         blurCheckTimer = null;
       }
+      cooldownPendingBlurStartedAtRef.current = null;
       const stillSplit = detectSplitScreenViewport(cooldownBaseline);
       cooldownIsSplitScreenRef.current = stillSplit;
       if (document.hasFocus() && !stillSplit) {
@@ -926,11 +984,13 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       const isSplitNow = detectSplitScreenViewport(cooldownBaseline);
       cooldownIsSplitScreenRef.current = isSplitNow;
       if (isSplitNow) {
+        cooldownPendingBlurStartedAtRef.current = null;
         engageCooldownShield(
           'Membuka Split Screen / mengecilkan layar saat masa tunggu',
           true
         );
       } else if (document.hasFocus()) {
+        cooldownPendingBlurStartedAtRef.current = null;
         cooldownFocusLostStartedAtRef.current = null;
         cooldownLastSustainedPenaltyAtRef.current = 0;
         setCooldownFocusShield(prev =>
@@ -1001,13 +1061,14 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
 
     // Continuous 1-second Cooldown Anti-Cheat Watchdog:
-    // 1. Freezes & resets timer to 7 minutes whenever Floating Window / Split Screen / unfocused / hidden is active
-    // 2. Detects silent Android Floating Windows / Pop-up View where blur didn't fire
+    // 1. Split Screen & Tab Hidden trigger IMMEDIATELY (0ms grace)
+    // 2. Focus-only loss (!hasDocFocus) honors 1.5s BLUR_VERIFY_DELAY_MS & internal interaction guard
     // 3. Escalates sustained Floating Window / Split Screen (>5s) every 5s until re-lock or Auto-Submit
     const cooldownWatchdog = setInterval(() => {
       if (isPageUnloadingRef.current) return;
       const latest = sessionRef.current;
       if (isSessionCompleted(latest.status) || latest.isLocked) {
+        cooldownPendingBlurStartedAtRef.current = null;
         setCooldownFocusShield(null);
         return;
       }
@@ -1017,8 +1078,30 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       const isSplitNow = !isHidden && detectSplitScreenViewport(cooldownBaseline);
       cooldownIsSplitScreenRef.current = isSplitNow;
 
-      if (isHidden || !hasDocFocus || isSplitNow) {
-        const now = Date.now();
+      const now = Date.now();
+      let isConfirmedFocusLoss = false;
+      if (isHidden || isSplitNow) {
+        cooldownPendingBlurStartedAtRef.current = null;
+        isConfirmedFocusLoss = true;
+      } else if (!hasDocFocus) {
+        if (isInternalInteractionRef.current) {
+          return;
+        }
+        if (cooldownFocusLostStartedAtRef.current !== null) {
+          isConfirmedFocusLoss = true;
+        } else {
+          if (cooldownPendingBlurStartedAtRef.current === null) {
+            cooldownPendingBlurStartedAtRef.current = now;
+          }
+          if (now - cooldownPendingBlurStartedAtRef.current >= BLUR_VERIFY_DELAY_MS) {
+            isConfirmedFocusLoss = true;
+          }
+        }
+      } else {
+        cooldownPendingBlurStartedAtRef.current = null;
+      }
+
+      if (isConfirmedFocusLoss) {
         const reason = isHidden
           ? 'Berpindah tab atau keluar dari halaman masa tunggu'
           : isSplitNow
@@ -1061,7 +1144,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             true
           );
         }
-      } else if (cooldownFocusLostStartedAtRef.current !== null) {
+      } else if (hasDocFocus && !isSplitNow && cooldownFocusLostStartedAtRef.current !== null) {
         cooldownFocusLostStartedAtRef.current = null;
         cooldownLastSustainedPenaltyAtRef.current = 0;
         setCooldownFocusShield(prev =>
@@ -1997,6 +2080,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           clearTimeout(blurVerifyTimer);
           blurVerifyTimer = null;
         }
+        pendingBlurStartedAtRef.current = null;
         if (fullscreenVerifyTimer) {
           clearTimeout(fullscreenVerifyTimer);
           fullscreenVerifyTimer = null;
@@ -2009,16 +2093,31 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const onBlur = () => {
       if (isPageUnloadingRef.current) return;
-      // Verify Android power-button / auto-sleep (fires blur ~50-300ms before visibilityState='hidden')
+      // If blur was triggered immediately during an internal button/option/modal/input touch (500ms guard),
+      // do NOT mark immediate violation — still schedule a 1.5s verification check in case a real Floating Window opens next.
+      if (pendingBlurStartedAtRef.current === null && !isInternalInteractionRef.current) {
+        pendingBlurStartedAtRef.current = Date.now();
+      }
       if (blurVerifyTimer) clearTimeout(blurVerifyTimer);
       blurVerifyTimer = setTimeout(() => {
         blurVerifyTimer = null;
         if (isPageUnloadingRef.current) return;
         if (document.visibilityState === 'hidden' || getPersistedScreenHiddenAt() !== null) {
+          pendingBlurStartedAtRef.current = null;
           return;
         }
+        // Only record violation if focus is STILL lost after full 1.5-second grace delay
         if (!document.hasFocus()) {
+          if (isInternalInteractionRef.current) {
+            // Re-arm timestamp so focusWatchdog checks again after internal touch finishes
+            pendingBlurStartedAtRef.current = Date.now();
+            return;
+          }
+          pendingBlurStartedAtRef.current = null;
           engageFocusLossShield('blur_loss', FLOATING_WINDOW_REASON, isSplitScreenActiveRef.current, false);
+        } else {
+          // Focus returned within < 1.5 seconds (hard touch / accidental slip) -> cancel violation!
+          pendingBlurStartedAtRef.current = null;
         }
       }, BLUR_VERIFY_DELAY_MS);
     };
@@ -2028,6 +2127,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         clearTimeout(blurVerifyTimer);
         blurVerifyTimer = null;
       }
+      // Cancel any pending <1.5s focus-loss grace check cleanly
+      pendingBlurStartedAtRef.current = null;
       if (document.visibilityState === 'visible') {
         resolveReturnFromScreenHidden();
       }
@@ -2117,7 +2218,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       const isSplitNow = checkIsSplitScreenViewport();
       isSplitScreenActiveRef.current = isSplitNow;
 
+      // Split Screen (>20% viewport shrink) is ALWAYS detected immediately (no 1.5s grace delay)
       if (isSplitNow) {
+        pendingBlurStartedAtRef.current = null;
         engageFocusLossShield(
           'blur_loss',
           'Membuka jendela mengambang (Floating Window) / Split Screen / Ukuran layar menyusut drastis',
@@ -2125,6 +2228,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           false
         );
       } else if (document.hasFocus()) {
+        pendingBlurStartedAtRef.current = null;
         focusLostStartedAtRef.current = null;
         lastSustainedPenaltyAtRef.current = 0;
         setFocusLostWarning(prev =>
@@ -2135,18 +2239,22 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     // 1-second continuous watchdog:
     // - While visibilityState === 'hidden': enforces 3-minute screen-off tolerance (NO Floating Window false positive!)
-    // - While visibilityState === 'visible': catches Android Pop-up View / Floating Window / Split Screen with ZERO grace
-    //   and escalates violation every 5 seconds if kept open
+    // - Split Screen (>20% width/height shrink): ALWAYS caught IMMEDIATELY (0ms grace)
+    // - Focus loss only (!document.hasFocus()): honors 1.5-second BLUR_VERIFY_DELAY_MS & 500ms internal interaction guard
+    //   so hard/long touch taps on mobile buttons NEVER cause false positives, while real Floating Windows are caught
+    //   after 1.5s and escalated every 5s if kept open.
     const focusWatchdog = setInterval(() => {
       if (isPageUnloadingRef.current) return;
       const latestSession = sessionRef.current;
       if (latestSession.isLocked || latestSession.status !== 'in_progress') {
+        pendingBlurStartedAtRef.current = null;
         setFocusLostWarning(null);
         return;
       }
 
       // If screen is off / page hidden: honor 3-minute grace period
       if (document.visibilityState === 'hidden') {
+        pendingBlurStartedAtRef.current = null;
         const hiddenAt = markScreenHiddenNow();
         const elapsedHiddenMs = Date.now() - hiddenAt;
         if (elapsedHiddenMs > SCREEN_OFF_GRACE_MS) {
@@ -2176,8 +2284,37 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       const isSplitNow = checkIsSplitScreenViewport();
       isSplitScreenActiveRef.current = isSplitNow;
 
-      if (!hasDocFocus || isSplitNow) {
-        const now = Date.now();
+      const now = Date.now();
+      let isConfirmedFocusViolation = false;
+
+      if (isSplitNow) {
+        // Split Screen (>20% viewport shrink): immediate trigger, zero delay
+        pendingBlurStartedAtRef.current = null;
+        isConfirmedFocusViolation = true;
+      } else if (!hasDocFocus) {
+        // Ignore transient focus blip while student is actively tapping internal buttons/options/modals/inputs
+        if (isInternalInteractionRef.current) {
+          return;
+        }
+        if (focusLostStartedAtRef.current !== null) {
+          // Already confirmed focus loss — continue sustained 5s escalation tracking
+          isConfirmedFocusViolation = true;
+        } else {
+          // Enforce 1.5-second grace verification window before flagging Floating Window
+          if (pendingBlurStartedAtRef.current === null) {
+            pendingBlurStartedAtRef.current = now;
+          }
+          if (now - pendingBlurStartedAtRef.current >= BLUR_VERIFY_DELAY_MS) {
+            pendingBlurStartedAtRef.current = null;
+            isConfirmedFocusViolation = true;
+          }
+        }
+      } else {
+        // Focus is healthy — clear any pending <1.5s blur timer cleanly
+        pendingBlurStartedAtRef.current = null;
+      }
+
+      if (isConfirmedFocusViolation) {
         const reason = isSplitNow
           ? 'Membuka jendela mengambang (Floating Window) / Split Screen / Ukuran layar menyusut drastis'
           : FLOATING_WINDOW_REASON;
@@ -2196,7 +2333,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         );
 
         if (focusLostStartedAtRef.current === null) {
-          // Newly detected focus loss via polling
+          // Newly confirmed focus loss (after 1.5s grace for blur, or immediate for Split Screen)
           focusLostStartedAtRef.current = now;
           lastSustainedPenaltyAtRef.current = now;
           handleViolation('blur_loss', reason);
@@ -2209,7 +2346,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             true
           );
         }
-      } else if (focusLostStartedAtRef.current !== null) {
+      } else if (hasDocFocus && !isSplitNow && focusLostStartedAtRef.current !== null) {
         // Focus returned & viewport restored: stop 5s escalation timer, keep overlay visible until student taps "Aktifkan Layar Penuh & Lanjutkan"
         focusLostStartedAtRef.current = null;
         lastSustainedPenaltyAtRef.current = 0;
@@ -2221,6 +2358,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
+      // Always block the OS context menu popup above, but do NOT falsely penalize mobile touch long-presses
+      // on navigation buttons / exam area (only log genuine desktop right-click attempts).
+      const pointerType = (e as unknown as { pointerType?: string }).pointerType;
+      const isRecentTouchPress =
+        pointerType === 'touch' ||
+        pointerType === 'pen' ||
+        isInternalInteractionRef.current ||
+        Date.now() - lastTouchInteractionAtRef.current < TOUCH_CONTEXTMENU_SUPPRESS_MS;
+      if (isRecentTouchPress) {
+        return;
+      }
       handleViolation('context_menu', 'Mencoba klik kanan');
     };
 
@@ -2246,6 +2394,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return () => {
       if (blurVerifyTimer) clearTimeout(blurVerifyTimer);
       if (fullscreenVerifyTimer) clearTimeout(fullscreenVerifyTimer);
+      pendingBlurStartedAtRef.current = null;
       clearInterval(focusWatchdog);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('blur', onBlur);
@@ -3652,10 +3801,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       ref={containerRef}
       className={
         isFallbackFullscreen
-          ? 'fixed inset-0 z-[55] overflow-y-auto bg-slate-50 px-3 sm:px-6 py-4 space-y-4 select-none notranslate cbt-secure-text'
-          : 'space-y-4 select-none notranslate cbt-secure-text'
+          ? 'fixed inset-0 z-[55] overflow-y-auto bg-slate-50 px-3 sm:px-6 py-4 space-y-4 select-none touch-manipulation notranslate cbt-secure-text'
+          : 'space-y-4 select-none touch-manipulation notranslate cbt-secure-text'
       }
       translate="no"
+      onTouchStartCapture={markTouchInternalInteraction}
+      onPointerDownCapture={markPointerInternalInteraction}
       onContextMenu={e => e.preventDefault()}
       onCopy={e => e.preventDefault()}
       onCut={e => e.preventDefault()}
@@ -3832,8 +3983,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           </div>
 
           <button
+            type="button"
+            onTouchStart={markTouchInternalInteraction}
+            onPointerDown={markPointerInternalInteraction}
+            onContextMenu={e => e.preventDefault()}
             onClick={() => setShowMobileQuestionList(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-semibold cursor-pointer shadow-2xs"
+            className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-semibold cursor-pointer shadow-2xs select-none touch-manipulation"
             title="Daftar Nomor Soal"
           >
             <Layers className="w-3.5 h-3.5" />
@@ -3952,7 +4107,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
               </span>
             </div>
 
-            <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 px-3 py-1 rounded-lg border border-amber-200 transition-colors">
+            <label
+              onTouchStart={markTouchInternalInteraction}
+              onPointerDown={markPointerInternalInteraction}
+              onContextMenu={e => e.preventDefault()}
+              className="flex items-center gap-2 cursor-pointer text-xs font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 px-3 py-1 rounded-lg border border-amber-200 transition-colors select-none touch-manipulation"
+            >
               <input
                 type="checkbox"
                 checked={isDoubtful}
@@ -4318,6 +4478,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 <input
                   type="text"
                   value={typeof studentAns === 'string' ? studentAns : ''}
+                  onTouchStart={markTouchInternalInteraction}
+                  onPointerDown={markPointerInternalInteraction}
+                  onFocus={markInternalInteraction}
                   onChange={e => handleTextAnswerChange(currentQ.id, e.target.value)}
                   onBlur={handleTextAnswerBlur}
                   placeholder="Ketik jawaban di sini..."
@@ -4326,7 +4489,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                   autoCapitalize="off"
                   spellCheck="false"
                   translate="no"
-                  className="w-full px-4 py-3 text-sm border border-slate-300 rounded-xl outline-none focus:border-blue-500 font-mono notranslate select-text"
+                  className="w-full px-4 py-3 text-sm border border-slate-300 rounded-xl outline-none focus:border-blue-500 font-mono notranslate select-text touch-manipulation"
                 />
               </div>
             )}
@@ -4345,6 +4508,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 <textarea
                   rows={6}
                   value={typeof studentAns === 'string' ? studentAns : ''}
+                  onTouchStart={markTouchInternalInteraction}
+                  onPointerDown={markPointerInternalInteraction}
+                  onFocus={markInternalInteraction}
                   onChange={e => handleTextAnswerChange(currentQ.id, e.target.value)}
                   onBlur={handleTextAnswerBlur}
                   placeholder="Ketikkan penjabaran uraian jawaban Anda secara rinci..."
@@ -4353,7 +4519,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                   autoCapitalize="off"
                   spellCheck="false"
                   translate="no"
-                  className="w-full p-4 text-xs border border-slate-300 rounded-xl outline-none focus:border-blue-500 leading-relaxed font-sans notranslate select-text"
+                  className="w-full p-4 text-xs border border-slate-300 rounded-xl outline-none focus:border-blue-500 leading-relaxed font-sans notranslate select-text touch-manipulation"
                 />
               </div>
             )}
@@ -4362,9 +4528,13 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           {/* Bottom Question Controls */}
           <div className="flex items-center justify-between pt-4 border-t border-slate-100">
             <button
+              type="button"
               disabled={currentQuestionIndex === 0}
+              onTouchStart={markTouchInternalInteraction}
+              onPointerDown={markPointerInternalInteraction}
+              onContextMenu={e => e.preventDefault()}
               onClick={() => goToQuestion(currentQuestionIndex - 1)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors cursor-pointer select-none touch-manipulation"
             >
               <ChevronLeft className="w-4 h-4" />
               <span>Sebelumnya</span>
@@ -4372,16 +4542,24 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
             {currentQuestionIndex < questions.length - 1 ? (
               <button
+                type="button"
+                onTouchStart={markTouchInternalInteraction}
+                onPointerDown={markPointerInternalInteraction}
+                onContextMenu={e => e.preventDefault()}
                 onClick={() => goToQuestion(currentQuestionIndex + 1)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer select-none touch-manipulation"
               >
                 <span>Berikutnya</span>
                 <ChevronRight className="w-4 h-4" />
               </button>
             ) : (
               <button
+                type="button"
+                onTouchStart={markTouchInternalInteraction}
+                onPointerDown={markPointerInternalInteraction}
+                onContextMenu={e => e.preventDefault()}
                 onClick={openSubmitConfirm}
-                className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shadow-xs cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shadow-xs cursor-pointer select-none touch-manipulation"
               >
                 <Send className="w-4 h-4" />
                 <span>Kumpulkan Ujian</span>
@@ -4414,8 +4592,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 return (
                   <button
                     key={q.id}
+                    type="button"
+                    onTouchStart={markTouchInternalInteraction}
+                    onPointerDown={markPointerInternalInteraction}
+                    onContextMenu={e => e.preventDefault()}
                     onClick={() => goToQuestion(idx)}
-                    className={`h-10 rounded-lg border text-xs flex items-center justify-center font-mono transition-all cursor-pointer ${colorClasses} ${
+                    className={`h-10 rounded-lg border text-xs flex items-center justify-center font-mono transition-all cursor-pointer select-none touch-manipulation ${colorClasses} ${
                       isCurrent ? 'ring-2 ring-blue-500 ring-offset-1 font-extrabold' : ''
                     }`}
                   >
@@ -4442,8 +4624,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             </div>
 
             <button
+              type="button"
+              onTouchStart={markTouchInternalInteraction}
+              onPointerDown={markPointerInternalInteraction}
+              onContextMenu={e => e.preventDefault()}
               onClick={openSubmitConfirm}
-              className="w-full mt-2 py-2 px-3 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
+              className="w-full mt-2 py-2 px-3 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer select-none touch-manipulation"
             >
               Kumpulkan Ujian Sekarang
             </button>
@@ -4452,19 +4638,30 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       </div>
 
       {/* Mobile Floating Action Bar (Smartphone) */}
-      <div className="flex md:hidden items-center justify-between gap-2 sticky bottom-2 z-20 bg-white/95 backdrop-blur-md p-2.5 rounded-xl border border-slate-200 shadow-lg mt-4">
+      <div
+        onContextMenu={e => e.preventDefault()}
+        className="flex md:hidden items-center justify-between gap-2 sticky bottom-2 z-20 bg-white/95 backdrop-blur-md p-2.5 rounded-xl border border-slate-200 shadow-lg mt-4 select-none touch-manipulation"
+      >
         <button
+          type="button"
           disabled={currentQuestionIndex === 0}
+          onTouchStart={markTouchInternalInteraction}
+          onPointerDown={markPointerInternalInteraction}
+          onContextMenu={e => e.preventDefault()}
           onClick={() => goToQuestion(currentQuestionIndex - 1)}
-          className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 disabled:opacity-40 rounded-lg min-w-[85px] cursor-pointer"
+          className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 disabled:opacity-40 rounded-lg min-w-[85px] cursor-pointer select-none touch-manipulation"
         >
           <ChevronLeft className="w-4 h-4" />
           <span>Sebelumnya</span>
         </button>
 
         <button
+          type="button"
+          onTouchStart={markTouchInternalInteraction}
+          onPointerDown={markPointerInternalInteraction}
+          onContextMenu={e => e.preventDefault()}
           onClick={() => handleToggleDoubtful(currentQ.id)}
-          className={`inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${
+          className={`inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold rounded-lg border transition-all cursor-pointer select-none touch-manipulation ${
             isDoubtful 
               ? 'bg-amber-400 text-slate-900 border-amber-500 shadow-xs font-bold' 
               : 'bg-amber-50 text-amber-800 border-amber-200'
@@ -4476,16 +4673,24 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
         {currentQuestionIndex < questions.length - 1 ? (
           <button
+            type="button"
+            onTouchStart={markTouchInternalInteraction}
+            onPointerDown={markPointerInternalInteraction}
+            onContextMenu={e => e.preventDefault()}
             onClick={() => goToQuestion(currentQuestionIndex + 1)}
-            className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs min-w-[85px] cursor-pointer"
+            className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs min-w-[85px] cursor-pointer select-none touch-manipulation"
           >
             <span>Lanjut</span>
             <ChevronRight className="w-4 h-4" />
           </button>
         ) : (
           <button
+            type="button"
+            onTouchStart={markTouchInternalInteraction}
+            onPointerDown={markPointerInternalInteraction}
+            onContextMenu={e => e.preventDefault()}
             onClick={openSubmitConfirm}
-            className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs min-w-[85px] cursor-pointer"
+            className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs min-w-[85px] cursor-pointer select-none touch-manipulation"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Kirim</span>
@@ -4495,7 +4700,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
       {/* Mobile Question List Bottom Sheet / Modal */}
       {showMobileQuestionList && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 backdrop-blur-xs p-0 sm:p-4">
+        <div
+          onContextMenu={e => e.preventDefault()}
+          onTouchStartCapture={markTouchInternalInteraction}
+          onPointerDownCapture={markPointerInternalInteraction}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 backdrop-blur-xs p-0 sm:p-4 select-none touch-manipulation"
+        >
           <div className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div>
@@ -4503,8 +4713,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 <p className="text-[11px] text-slate-500">Kelas {student.className} · {exam.subjectName}</p>
               </div>
               <button
+                type="button"
+                onTouchStart={markTouchInternalInteraction}
+                onPointerDown={markPointerInternalInteraction}
+                onContextMenu={e => e.preventDefault()}
                 onClick={() => setShowMobileQuestionList(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer select-none touch-manipulation"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -4527,11 +4741,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 return (
                   <button
                     key={q.id}
+                    type="button"
+                    onTouchStart={markTouchInternalInteraction}
+                    onPointerDown={markPointerInternalInteraction}
+                    onContextMenu={e => e.preventDefault()}
                     onClick={() => {
                       goToQuestion(idx);
                       setShowMobileQuestionList(false);
                     }}
-                    className={`h-11 rounded-xl border text-xs flex items-center justify-center font-mono font-bold transition-all cursor-pointer ${colorClasses} ${
+                    className={`h-11 rounded-xl border text-xs flex items-center justify-center font-mono font-bold transition-all cursor-pointer select-none touch-manipulation ${colorClasses} ${
                       isCurrent ? 'ring-2 ring-blue-600 ring-offset-2' : ''
                     }`}
                   >
@@ -4558,11 +4776,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
             <div className="pt-2">
               <button
+                type="button"
+                onTouchStart={markTouchInternalInteraction}
+                onPointerDown={markPointerInternalInteraction}
+                onContextMenu={e => e.preventDefault()}
                 onClick={() => {
                   setShowMobileQuestionList(false);
                   openSubmitConfirm();
                 }}
-                className="w-full py-2.5 px-3 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl cursor-pointer"
+                className="w-full py-2.5 px-3 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl cursor-pointer select-none touch-manipulation"
               >
                 Selesai & Kumpulkan Ujian
               </button>
@@ -4573,7 +4795,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
       {/* Confirmation Modal */}
       {showSubmitConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+        <div
+          onContextMenu={e => e.preventDefault()}
+          onTouchStartCapture={markTouchInternalInteraction}
+          onPointerDownCapture={markPointerInternalInteraction}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 select-none touch-manipulation"
+        >
           <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4 text-center">
             <div className={`w-12 h-12 rounded-xl flex items-center justify-center mx-auto ${
               isQueuedOffline && !isSubmitting
