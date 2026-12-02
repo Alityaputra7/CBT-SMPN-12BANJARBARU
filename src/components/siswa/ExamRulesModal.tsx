@@ -82,9 +82,9 @@ export const ExamRulesModal: React.FC<ExamRulesModalProps> = ({
   const rules = [
     {
       num: '01',
-      title: 'Larangan Jendela Mengambang & Aplikasi Lain',
+      title: 'Wajib Mode Layar Penuh & Larangan Aplikasi Lain',
       description:
-        'Dilarang membuka Google, tab lain, Floating Window (jendela mengambang), atau Split Screen selama ujian berlangsung maupun saat layar masa tunggu aktif.',
+        'Ujian wajib berjalan dalam Mode Layar Penuh (Fullscreen). Keluar dari layar penuh, membuka Google, tab lain, Floating Window (jendela mengambang), atau Split Screen selama ujian maupun masa tunggu otomatis tercatat sebagai pelanggaran.',
       icon: Ban,
       iconTone: 'bg-rose-50 text-rose-700 border-rose-200'
     },

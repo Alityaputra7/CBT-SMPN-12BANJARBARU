@@ -86,6 +86,7 @@ import {
 import { isExamMatchingStudentClass, isQuestionMatchingClass } from './utils/classGroups';
 import { getStudentSessionDeviceId, detectClientDeviceInfo } from './utils/sessionDevice';
 import { validateExamSchedule } from './utils/scheduleValidator';
+import { enterFullscreen, exitFullscreenSafely } from './utils/fullscreen';
 import { Navbar } from './components/layout/Navbar';
 import { DatabaseSchemaViewer } from './components/erd/DatabaseSchemaViewer';
 import { LoginModal } from './components/auth/LoginModal';
@@ -1586,6 +1587,10 @@ export default function App() {
             ? `Sanksi Logout ke-${pen.logoutCount} Saat Masa Tunggu (Tunggu 7 Menit)`
             : `Sanksi Logout ke-${pen.logoutCount} (Tunggu ${pen.penaltyMinutes} Menit)`;
         }
+        if (!isExistingDone && !existing.isLocked && existing.status === 'in_progress') {
+          // Immediately request fullscreen inside the login click gesture when resuming an active exam
+          void enterFullscreen();
+        }
         syncedSession = isExistingDone
           ? existing
           : {
@@ -1910,6 +1915,7 @@ export default function App() {
 
     // Clear persisted student auth/exam session ONLY on explicit Logout
     clearPersistedStudentSession();
+    void exitFullscreenSafely();
 
     setForcedLogoutTarget(null);
     setIsProcessingForcedLogout(false);
@@ -2207,6 +2213,10 @@ export default function App() {
     if (existingTarget) {
       if (isSessionCompleted(existingTarget.status)) {
         return;
+      }
+      if (existingTarget.status === 'in_progress' && !existingTarget.isLocked) {
+        // Immediately enter fullscreen when student resumes an active in_progress exam
+        void enterFullscreen();
       }
       activeSess = {
         ...existingTarget,
@@ -2660,7 +2670,10 @@ export default function App() {
                   <button
                     type="button"
                     disabled={isProcessingForcedLogout}
-                    onClick={() => setForcedLogoutTarget(null)}
+                    onClick={() => {
+                      void enterFullscreen();
+                      setForcedLogoutTarget(null);
+                    }}
                     className="w-full sm:w-auto px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition-colors cursor-pointer shadow-xs"
                   >
                     Batal &amp; Lanjutkan Ujian

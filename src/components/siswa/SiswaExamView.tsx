@@ -77,6 +77,13 @@ import {
   getStudentSessionDeviceId, 
   detectClientDeviceInfo 
 } from '../../utils/sessionDevice';
+import {
+  enterFullscreen as requestBrowserFullscreen,
+  exitFullscreenSafely,
+  isCurrentlyFullscreen,
+  isFullscreenSupported,
+  addFullscreenChangeListener
+} from '../../utils/fullscreen';
 
 // Screen-off tolerance: phone screen turning off / sleeping <= 3 minutes (180,000 ms) is NOT counted as a violation.
 // Exceeding 3 minutes triggers a violation immediately.
@@ -192,7 +199,10 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(() =>
     Math.max(0, session.currentQuestionIndex ?? persistedForExam?.current_question_index ?? 0)
   );
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isCurrentlyFullscreen());
+  const [isFallbackFullscreen, setIsFallbackFullscreen] = useState<boolean>(
+    () => !isFullscreenSupported()
+  );
   const [hasStarted, setHasStarted] = useState<boolean>(() =>
     !isSessionCompleted(session.status) &&
     (session.status === 'in_progress' ||
@@ -247,6 +257,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     active: boolean;
     reason: string;
     isSplitScreen: boolean;
+    isFullscreenExit?: boolean;
     focusReturned: boolean;
   } | null>(null);
   const [cooldownUntil, setCooldownUntil] = useState<number | null>(() => {
@@ -275,6 +286,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     active: boolean;
     reason: string;
     isSplitScreen: boolean;
+    isFullscreenExit?: boolean;
     focusReturned: boolean;
   } | null>(null);
   const [screenOffNotice, setScreenOffNotice] = useState<string | null>(null);
@@ -296,6 +308,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const timeRemainingRef = useRef<number>(timeRemaining);
   const currentQuestionIndexRef = useRef<number>(currentQuestionIndex);
   const hasStartedRef = useRef<boolean>(hasStarted);
+  const isSubmittingRef = useRef<boolean>(false);
+  const isIntentionalFullscreenExitRef = useRef<boolean>(false);
+  const wasInFullscreenRef = useRef<boolean>(isCurrentlyFullscreen());
   const isPageUnloadingRef = useRef<boolean>(false);
   const lastViolationAtRef = useRef<number>(0);
   const lastCooldownEscapeAtRef = useRef<number>(0);
@@ -392,6 +407,24 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   useEffect(() => {
     cooldownUntilRef.current = cooldownUntil;
   }, [cooldownUntil]);
+
+  useEffect(() => {
+    isSubmittingRef.current = isSubmitting;
+  }, [isSubmitting]);
+
+  // Keep native fullscreen state synchronized across standard + vendor-prefixed events
+  useEffect(() => {
+    const syncNativeFullscreen = () => {
+      const active = isCurrentlyFullscreen();
+      setIsFullscreen(active);
+      if (active) {
+        wasInFullscreenRef.current = true;
+        setIsFallbackFullscreen(false);
+      }
+    };
+    syncNativeFullscreen();
+    return addFullscreenChangeListener(syncNativeFullscreen);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -729,6 +762,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
 
     let blurCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    let cooldownFsVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
     const triggerCooldownEscape = (reason: string, bypassCooldown = false) => {
       if (isPageUnloadingRef.current) return;
@@ -801,7 +835,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         cooldownUntilRef.current = nextUntil;
         setCooldownUntil(nextUntil);
         setCooldownEscapeAlert(
-          `PELANGGARAN SAAT MASA TUNGGU! Terdeteksi membuka jendela mengambang / aplikasi lain (${reason}). Waktu tunggu diperpanjang menjadi 7 menit.`
+          `PELANGGARAN SAAT MASA TUNGGU! ${reason}. Waktu tunggu diperpanjang menjadi 7 menit.`
         );
         persistExamSnapshotLocally(
           { ...res.session, unlockCooldownUntil: nextUntil },
@@ -810,7 +844,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       });
     };
 
-    const engageCooldownShield = (reason: string, isSplitScreen = false) => {
+    const engageCooldownShield = (
+      reason: string,
+      isSplitScreen = false,
+      isFullscreenExit = false
+    ) => {
       if (isPageUnloadingRef.current) return;
       const latest = sessionRef.current;
       if (isSessionCompleted(latest.status) || latest.isLocked) return;
@@ -825,6 +863,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         active: true,
         reason,
         isSplitScreen,
+        isFullscreenExit,
         focusReturned: document.hasFocus(),
       });
 
@@ -901,13 +940,49 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
 
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement) {
+      if (!isCurrentlyFullscreen()) {
         setIsFullscreen(false);
-        if (!document.hasFocus()) {
-          engageCooldownShield(COOLDOWN_FLOATING_REASON, cooldownIsSplitScreenRef.current);
+        if (
+          isIntentionalFullscreenExitRef.current ||
+          isSubmittingRef.current ||
+          isPageUnloadingRef.current
+        ) {
+          return;
         }
+        // Immediately cover cooldown screen with full-screen warning overlay
+        setCooldownFocusShield(prev => ({
+          active: true,
+          reason: prev?.reason || 'Keluar dari mode layar penuh (Fullscreen) saat masa tunggu',
+          isSplitScreen: cooldownIsSplitScreenRef.current,
+          isFullscreenExit: true,
+          focusReturned: document.hasFocus(),
+        }));
+        if (cooldownFsVerifyTimer) clearTimeout(cooldownFsVerifyTimer);
+        cooldownFsVerifyTimer = setTimeout(() => {
+          cooldownFsVerifyTimer = null;
+          if (
+            isIntentionalFullscreenExitRef.current ||
+            isSubmittingRef.current ||
+            isPageUnloadingRef.current
+          ) {
+            return;
+          }
+          if (!isCurrentlyFullscreen()) {
+            engageCooldownShield(
+              'Keluar dari mode layar penuh (Fullscreen) saat masa tunggu',
+              cooldownIsSplitScreenRef.current,
+              true
+            );
+          }
+        }, 300);
       } else {
+        if (cooldownFsVerifyTimer) {
+          clearTimeout(cooldownFsVerifyTimer);
+          cooldownFsVerifyTimer = null;
+        }
+        wasInFullscreenRef.current = true;
         setIsFullscreen(true);
+        setIsFallbackFullscreen(false);
       }
     };
 
@@ -999,18 +1074,19 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('focus', onWindowFocus);
     window.addEventListener('resize', onWindowResize);
-    document.addEventListener('fullscreenchange', onFullscreenChange);
+    const removeCooldownFullscreenListener = addFullscreenChangeListener(onFullscreenChange);
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
       if (blurCheckTimer) clearTimeout(blurCheckTimer);
+      if (cooldownFsVerifyTimer) clearTimeout(cooldownFsVerifyTimer);
       clearInterval(cooldownWatchdog);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('resize', onWindowResize);
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      removeCooldownFullscreenListener();
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('keydown', onKeyDown);
     };
@@ -1571,20 +1647,29 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }, 300);
   };
 
-  // Fullscreen controller
-  const enterFullscreen = async () => {
-    try {
-      if (document.documentElement.requestFullscreen) {
-        await document.documentElement.requestFullscreen();
-      }
+  // Cross-browser Fullscreen controller with graceful fixed inset-0 fallback for older iOS Safari
+  const enterFullscreen = async (): Promise<boolean> => {
+    isIntentionalFullscreenExitRef.current = false;
+    const res = await requestBrowserFullscreen();
+    if (res.entered) {
+      wasInFullscreenRef.current = true;
       setIsFullscreen(true);
-    } catch {
-      // In iframes or strict sandbox, graceful fallback
-      setIsFullscreen(true);
+      setIsFallbackFullscreen(false);
+      return true;
     }
+    // Graceful fallback (older iOS Safari or restricted iframe): never crash, activate fixed inset-0 shell
+    if (res.fallback) {
+      setIsFallbackFullscreen(true);
+      setIsFullscreen(true);
+      return true;
+    }
+    return false;
   };
 
-  const executeStartExam = async (targetExamOverride?: ExamSchedule) => {
+  const executeStartExam = async (
+    targetExamOverride?: ExamSchedule,
+    options?: { fullscreenPromise?: Promise<boolean> }
+  ) => {
     const activeExam = targetExamOverride || exam;
     const activeQuestionsCount = questionBank.questions.filter(
       q => q.subjectId === activeExam.subjectId && isQuestionMatchingClass(q.classId, q.grade, student.classId)
@@ -1603,7 +1688,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }
 
     setStartGuardError(null);
-    await enterFullscreen();
+    if (options?.fullscreenPromise) {
+      await options.fullscreenPromise;
+    } else {
+      await enterFullscreen();
+    }
     setHasStarted(true);
     const latest = sessionRef.current;
     const isSameExamSession = latest.examId === activeExam.id;
@@ -1658,16 +1747,20 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       return;
     }
 
-    await executeStartExam(exam);
+    // Call enterFullscreen() synchronously within the user click gesture before displaying exam questions
+    const fsPromise = enterFullscreen();
+    await executeStartExam(exam, { fullscreenPromise: fsPromise });
   };
 
   const handleConfirmRulesAndStart = async () => {
+    // Call enterFullscreen() FIRST synchronously within the click gesture of "Mulai Kerjakan Ujian"
+    const fsPromise = enterFullscreen();
     const targetExam = rulesModalExam || exam;
     setIsStartingFromModal(true);
     try {
       saveExamIntegrityAgreement(student.nis, targetExam.id);
       setRulesModalExam(null);
-      await executeStartExam(targetExam);
+      await executeStartExam(targetExam, { fullscreenPromise: fsPromise });
     } finally {
       setIsStartingFromModal(false);
     }
@@ -1838,24 +1931,26 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     const engageFocusLossShield = (
       type: ViolationType,
       reason: string,
-      isSplitScreen = false
+      isSplitScreen = false,
+      isFullscreenExit = false
     ) => {
       if (isPageUnloadingRef.current) return;
       const latestSession = sessionRef.current;
       if (latestSession.isLocked || latestSession.status !== 'in_progress') return;
 
       const now = Date.now();
-      if (focusLostStartedAtRef.current === null) {
+      if (focusLostStartedAtRef.current === null && !isFullscreenExit) {
         focusLostStartedAtRef.current = now;
         lastSustainedPenaltyAtRef.current = now;
       }
 
-      // Immediately blackout/hide exam questions so student cannot read questions behind a floating window
+      // Immediately blackout/hide exam questions so student cannot read questions behind a floating window or after exiting fullscreen
       setFocusLostWarning({
         active: true,
         reason,
         isSplitScreen,
-        focusReturned: false,
+        isFullscreenExit,
+        focusReturned: document.hasFocus(),
       });
 
       handleViolation(type, reason);
@@ -1866,7 +1961,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     // Evaluate elapsed screen-off / hidden duration when returning to visible:
     // <= 3 minutes (180,000 ms) -> NOT a violation (show brief non-penalty notice)
-    // > 3 minutes -> Violation recorded immediately
+    // > 3 minutes -> Violation recorded immediately & full-screen warning overlay shown
     const resolveReturnFromScreenHidden = () => {
       const hiddenAt = getPersistedScreenHiddenAt();
       if (hiddenAt === null) return;
@@ -1875,11 +1970,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
       if (elapsedMs > SCREEN_OFF_GRACE_MS) {
         const durLabel = formatCooldownMMSS(Math.ceil(elapsedMs / 1000));
-        handleViolation(
-          'tab_switch',
-          `Layar HP mati / keluar dari halaman ujian lebih dari 3 menit (${durLabel})`,
-          true
-        );
+        const reason = `Layar HP mati / keluar dari halaman ujian lebih dari 3 menit (${durLabel})`;
+        setFocusLostWarning({
+          active: true,
+          reason,
+          isSplitScreen: false,
+          isFullscreenExit: false,
+          focusReturned: document.hasFocus(),
+        });
+        handleViolation('tab_switch', reason, true);
       } else {
         // Screen sleep <= 3 minutes: NOT a violation! Clear focus loss timers cleanly.
         focusLostStartedAtRef.current = null;
@@ -1893,7 +1992,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        // Cancel pending blur timer so OS power-button / screen sleep is NEVER miscounted as Floating Window
+        // Cancel pending blur/fullscreen timers so OS power-button / screen sleep is NEVER miscounted
         if (blurVerifyTimer) {
           clearTimeout(blurVerifyTimer);
           blurVerifyTimer = null;
@@ -1910,8 +2009,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const onBlur = () => {
       if (isPageUnloadingRef.current) return;
-      // 450ms verification: Android power-button / auto-sleep fires blur ~50-300ms before visibilityState='hidden'.
-      // If screen turned off (visibilityState === 'hidden'), skip Floating Window penalty and let 3-minute grace handle it.
+      // Verify Android power-button / auto-sleep (fires blur ~50-300ms before visibilityState='hidden')
       if (blurVerifyTimer) clearTimeout(blurVerifyTimer);
       blurVerifyTimer = setTimeout(() => {
         blurVerifyTimer = null;
@@ -1920,7 +2018,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           return;
         }
         if (!document.hasFocus()) {
-          engageFocusLossShield('blur_loss', FLOATING_WINDOW_REASON, isSplitScreenActiveRef.current);
+          engageFocusLossShield('blur_loss', FLOATING_WINDOW_REASON, isSplitScreenActiveRef.current, false);
         }
       }, BLUR_VERIFY_DELAY_MS);
     };
@@ -1937,10 +2035,13 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       isSplitScreenActiveRef.current = stillSplit;
 
       if (document.hasFocus() && !stillSplit) {
+        // Stop 5s sustained escalation timer, but KEEP the full-screen warning overlay open
+        // so the student MUST tap "Aktifkan Layar Penuh & Lanjutkan" to re-enter Fullscreen!
         focusLostStartedAtRef.current = null;
         lastSustainedPenaltyAtRef.current = 0;
-        // Overlay closes only after floating window/split-screen is closed and focus genuinely returns
-        setFocusLostWarning(null);
+        setFocusLostWarning(prev =>
+          prev?.active ? { ...prev, isSplitScreen: false, focusReturned: true } : null
+        );
       } else if (stillSplit) {
         setFocusLostWarning(prev =>
           prev
@@ -1949,6 +2050,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 active: true,
                 reason: 'Mode Split Screen masih aktif. Kembalikan layar ke ukuran penuh untuk melanjutkan ujian.',
                 isSplitScreen: true,
+                isFullscreenExit: false,
                 focusReturned: document.hasFocus(),
               }
         );
@@ -1956,22 +2058,56 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
 
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement) {
+      if (!isCurrentlyFullscreen()) {
         setIsFullscreen(false);
-        // Verify after 400ms that fullscreen exit was NOT caused by phone screen turning off
+        // Never penalize intentional fullscreen exit (clicking Kumpulkan / Logout / page unload)
+        if (
+          isIntentionalFullscreenExitRef.current ||
+          isSubmittingRef.current ||
+          isPageUnloadingRef.current
+        ) {
+          return;
+        }
+        const latestSession = sessionRef.current;
+        if (latestSession.isLocked || latestSession.status !== 'in_progress') {
+          return;
+        }
+
+        // Immediately cover exam questions with opaque full-screen warning overlay
+        setFocusLostWarning({
+          active: true,
+          reason: 'Keluar dari mode layar penuh (Fullscreen)',
+          isSplitScreen: false,
+          isFullscreenExit: true,
+          focusReturned: document.hasFocus(),
+        });
+
+        // Verify after 300ms that fullscreen exit was NOT caused by phone screen turning off
         if (fullscreenVerifyTimer) clearTimeout(fullscreenVerifyTimer);
         fullscreenVerifyTimer = setTimeout(() => {
           fullscreenVerifyTimer = null;
-          if (isPageUnloadingRef.current) return;
+          if (
+            isIntentionalFullscreenExitRef.current ||
+            isSubmittingRef.current ||
+            isPageUnloadingRef.current
+          ) {
+            return;
+          }
           if (document.visibilityState === 'hidden' || getPersistedScreenHiddenAt() !== null) {
             return;
           }
-          if (!document.fullscreenElement) {
-            handleViolation('exit_fullscreen', 'Keluar dari mode layar penuh (fullscreen)');
+          if (!isCurrentlyFullscreen()) {
+            handleViolation('exit_fullscreen', 'Keluar dari mode layar penuh (Fullscreen)');
           }
-        }, 400);
+        }, 300);
       } else {
+        if (fullscreenVerifyTimer) {
+          clearTimeout(fullscreenVerifyTimer);
+          fullscreenVerifyTimer = null;
+        }
+        wasInFullscreenRef.current = true;
         setIsFullscreen(true);
+        setIsFallbackFullscreen(false);
       }
     };
 
@@ -1985,12 +2121,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         engageFocusLossShield(
           'blur_loss',
           'Membuka jendela mengambang (Floating Window) / Split Screen / Ukuran layar menyusut drastis',
-          true
+          true,
+          false
         );
       } else if (document.hasFocus()) {
         focusLostStartedAtRef.current = null;
         lastSustainedPenaltyAtRef.current = 0;
-        setFocusLostWarning(null);
+        setFocusLostWarning(prev =>
+          prev?.active ? { ...prev, isSplitScreen: false, focusReturned: true } : null
+        );
       }
     };
 
@@ -2013,11 +2152,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         if (elapsedHiddenMs > SCREEN_OFF_GRACE_MS) {
           clearScreenHiddenMarker();
           const durLabel = formatCooldownMMSS(Math.ceil(elapsedHiddenMs / 1000));
-          handleViolation(
-            'tab_switch',
-            `Layar HP mati / keluar dari halaman ujian lebih dari 3 menit (${durLabel})`,
-            true
-          );
+          const reason = `Layar HP mati / keluar dari halaman ujian lebih dari 3 menit (${durLabel})`;
+          setFocusLostWarning({
+            active: true,
+            reason,
+            isSplitScreen: false,
+            isFullscreenExit: false,
+            focusReturned: false,
+          });
+          handleViolation('tab_switch', reason, true);
           // Re-arm hidden marker so staying hidden > 3 more minutes counts again
           markScreenHiddenNow();
         }
@@ -2047,6 +2190,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 active: true,
                 reason,
                 isSplitScreen: isSplitNow,
+                isFullscreenExit: false,
                 focusReturned: hasDocFocus,
               }
         );
@@ -2066,10 +2210,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           );
         }
       } else if (focusLostStartedAtRef.current !== null) {
-        // Focus fully returned & viewport restored
+        // Focus returned & viewport restored: stop 5s escalation timer, keep overlay visible until student taps "Aktifkan Layar Penuh & Lanjutkan"
         focusLostStartedAtRef.current = null;
         lastSustainedPenaltyAtRef.current = 0;
-        setFocusLostWarning(null);
+        setFocusLostWarning(prev =>
+          prev?.active ? { ...prev, isSplitScreen: false, focusReturned: true } : null
+        );
       }
     }, 1000);
 
@@ -2092,7 +2238,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('blur', onBlur);
     window.addEventListener('focus', onFocus);
-    document.addEventListener('fullscreenchange', onFullscreenChange);
+    const removeExamFullscreenListener = addFullscreenChangeListener(onFullscreenChange);
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('keydown', onKeyDown);
@@ -2104,7 +2250,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      removeExamFullscreenListener();
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('keydown', onKeyDown);
@@ -2320,6 +2466,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     customLockReason?: string
   ): Promise<boolean> => {
     if (isSubmitting) return false;
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
     setSubmitRetryStatus('Mengirim lembar jawaban ke server... (Percobaan 1/4)');
@@ -2357,6 +2504,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       }
 
       // Only transition screen AFTER database persistence is confirmed
+      isIntentionalFullscreenExitRef.current = true;
+      setIsFallbackFullscreen(false);
       clearSyncError();
       setIsQueuedOffline(false);
       // Keep student login identity intact; clear ONLY this finished exam's active_exam_id
@@ -2366,6 +2515,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       onUpdateSession(result.session, { skipSupabaseMirror: true });
       setShowSubmitConfirm(false);
       setSaveStatus('saved');
+      void exitFullscreenSafely();
       return true;
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err || '');
@@ -2382,6 +2532,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       }
       return false;
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
       setSubmitRetryStatus(null);
     }
@@ -2411,6 +2562,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   })();
 
   const handleGoToScheduleList = async (preferredNextExamId?: string) => {
+    isIntentionalFullscreenExitRef.current = true;
+    setIsFallbackFullscreen(false);
     setJustCompletedExamId(null);
     setHasStarted(false);
     setViolationAlert(null);
@@ -2418,13 +2571,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     setSubmitError(null);
     setUnlockCheckNotice(null);
     setCurrentQuestionIndex(0);
-    if (document.fullscreenElement && document.exitFullscreen) {
-      try {
-        await document.exitFullscreen();
-      } catch {
-        // Ignore fullscreen exit errors
-      }
-    }
+    await exitFullscreenSafely();
     if (onReturnToScheduleList) {
       await onReturnToScheduleList(preferredNextExamId);
     } else if (preferredNextExamId && onSelectExam) {
@@ -2570,6 +2717,10 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                       disabled={exIsDone}
                       onClick={() => {
                         if (exIsDone || !onSelectExam) return;
+                        if (exInProgress && !exIsLocked) {
+                          // Immediately request fullscreen on user click when resuming an active in_progress exam
+                          void enterFullscreen();
+                        }
                         setJustCompletedExamId(null);
                         setStartGuardError(null);
                         onSelectExam(ex);
@@ -3070,26 +3221,76 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         : 'border-amber-500';
 
     const isCooldownPausedByFloat = Boolean(cooldownFocusShield?.active);
+    const needsCooldownFullscreenGate =
+      !isCooldownPausedByFloat &&
+      !isFullscreen &&
+      !isFallbackFullscreen &&
+      isFullscreenSupported();
+
+    const handleRestoreCooldownFullscreen = async () => {
+      window.focus();
+      await enterFullscreen();
+      if (document.hasFocus() && !cooldownIsSplitScreenRef.current) {
+        cooldownFocusLostStartedAtRef.current = null;
+        cooldownLastSustainedPenaltyAtRef.current = 0;
+        setCooldownFocusShield(null);
+      }
+    };
 
     return (
       <div
-        className={`max-w-lg mx-auto my-10 bg-white border-2 ${cardBorder} rounded-2xl shadow-2xl overflow-hidden select-none`}
+        className={
+          isFallbackFullscreen
+            ? 'fixed inset-0 z-[55] overflow-y-auto bg-slate-950/95 p-4 flex items-center justify-center'
+            : ''
+        }
+      >
+      <div
+        className={`max-w-lg mx-auto my-10 w-full bg-white border-2 ${cardBorder} rounded-2xl shadow-2xl overflow-hidden select-none`}
         onContextMenu={e => e.preventDefault()}
         onCopy={e => e.preventDefault()}
       >
-        {/* Full-Screen Opaque Red Blocker During Cooldown when Floating Window / Split Screen / Tab Switch is Detected */}
+        {/* Non-Punitive Fullscreen Restore Gate during Cooldown (e.g. after page refresh) */}
+        {needsCooldownFullscreenGate && (
+          <div
+            onClick={() => void enterFullscreen()}
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-5 select-none cursor-pointer"
+          >
+            <div className="bg-slate-900 border-2 border-amber-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
+              <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border border-amber-400 text-amber-300 flex items-center justify-center mx-auto">
+                <Maximize className="w-8 h-8" />
+              </div>
+              <div className="space-y-1.5">
+                <span className="inline-block text-[11px] font-mono font-bold px-3 py-1 rounded-full bg-amber-500 text-slate-950">
+                  MASA TUNGGU: {formatCooldownMMSS(cooldownRemainingSec)}
+                </span>
+                <h3 className="text-lg font-extrabold text-white">
+                  Mode Layar Penuh Diperlukan
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Layar masa tunggu ujian wajib berjalan dalam mode Layar Penuh (Fullscreen). Ketuk tombol di bawah untuk mengaktifkan layar penuh kembali.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  void enterFullscreen();
+                }}
+                className="w-full py-3 px-4 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+              >
+                <Maximize className="w-4 h-4" />
+                <span>Kembali ke Layar Penuh</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Full-Screen Opaque Red Blocker During Cooldown when Fullscreen Exit / Floating Window / Split Screen / Tab Switch is Detected */}
         {isCooldownPausedByFloat && (
           <div
-            onClick={async () => {
-              window.focus();
-              if (document.hasFocus() && !cooldownIsSplitScreenRef.current) {
-                cooldownFocusLostStartedAtRef.current = null;
-                cooldownLastSustainedPenaltyAtRef.current = 0;
-                setCooldownFocusShield(null);
-                await enterFullscreen();
-              }
-            }}
-            className="fixed inset-0 z-[95] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none"
+            onClick={() => void handleRestoreCooldownFullscreen()}
+            className="fixed inset-0 z-[95] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none cursor-pointer"
           >
             <div className="bg-slate-950/95 border-2 border-rose-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
               <div className="w-16 h-16 rounded-2xl bg-rose-600/25 border border-rose-500 text-rose-400 flex items-center justify-center mx-auto animate-pulse">
@@ -3108,36 +3309,35 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                   </span>
                 </div>
                 <h3 className="text-lg font-extrabold text-white tracking-tight">
-                  PELANGGARAN SAAT MASA TUNGGU!
+                  {cooldownFocusShield?.isFullscreenExit
+                    ? 'KELUAR DARI LAYAR PENUH SAAT MASA TUNGGU!'
+                    : 'PELANGGARAN SAAT MASA TUNGGU!'}
                 </h3>
                 <p className="text-xs text-rose-100 leading-relaxed">
-                  {cooldownFocusShield?.isSplitScreen
-                    ? 'Terdeteksi mengaktifkan mode Split Screen / mengecilkan layar. Waktu tunggu diperpanjang menjadi 7 menit.'
-                    : 'Terdeteksi membuka jendela mengambang / aplikasi lain. Waktu tunggu diperpanjang menjadi 7 menit.'}
+                  {cooldownFocusShield?.isFullscreenExit
+                    ? 'Anda terdeteksi keluar dari mode layar penuh (Fullscreen) saat masa tunggu berlangsung. Waktu tunggu diperpanjang menjadi 7 menit.'
+                    : cooldownFocusShield?.isSplitScreen
+                      ? 'Terdeteksi mengaktifkan mode Split Screen / mengecilkan layar. Waktu tunggu diperpanjang menjadi 7 menit.'
+                      : 'Terdeteksi membuka jendela mengambang / aplikasi lain. Waktu tunggu diperpanjang menjadi 7 menit.'}
                 </p>
                 <p className="text-[11px] text-amber-300 bg-amber-950/70 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">
-                  Tutup jendela mengambang / aplikasi lain sekarang! Membiarkannya terbuka lebih dari 5 detik akan memicu pelanggaran berulang hingga akun dikunci kembali atau ujian <strong>dikumpulkan otomatis (Auto-Submit)</strong>.
+                  Aktifkan kembali mode Layar Penuh dan tutup semua jendela mengambang / aplikasi lain sekarang! Pelanggaran berulang akan mengunci akun kembali atau memicu <strong>Auto-Submit</strong>.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={async e => {
+                onClick={e => {
                   e.stopPropagation();
-                  window.focus();
-                  if (document.hasFocus() && !cooldownIsSplitScreenRef.current) {
-                    cooldownFocusLostStartedAtRef.current = null;
-                    cooldownLastSustainedPenaltyAtRef.current = 0;
-                    setCooldownFocusShield(null);
-                    await enterFullscreen();
-                  }
+                  void handleRestoreCooldownFullscreen();
                 }}
-                className="w-full py-3 px-4 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer"
+                className="w-full py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
               >
-                {cooldownFocusShield?.isSplitScreen
-                  ? 'Saya Sudah Keluar dari Split Screen — Lanjutkan Masa Tunggu'
-                  : cooldownFocusShield?.focusReturned
-                    ? 'Saya Mengerti — Tutup Peringatan & Lanjutkan Masa Tunggu'
-                    : 'Tutup Jendela Mengambang & Ketuk untuk Melanjutkan Masa Tunggu'}
+                <Maximize className="w-4 h-4 shrink-0" />
+                <span>
+                  {cooldownFocusShield?.isSplitScreen
+                    ? 'Kembali ke Layar Penuh & Lanjutkan Masa Tunggu'
+                    : 'Aktifkan Layar Penuh & Lanjutkan'}
+                </span>
               </button>
             </div>
           </div>
@@ -3281,6 +3481,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           </div>
         </div>
       </div>
+      </div>
     );
   }
 
@@ -3420,30 +3621,87 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const studentAns = localAnswers[currentQ.id]?.answer;
   const isDoubtful = !!localAnswers[currentQ.id]?.isDoubtful;
   const isShieldActive = Boolean(focusLostWarning?.active);
+  const needsFullscreenRestoreGate =
+    !isShieldActive &&
+    !(violationAlert && violationAlert.show) &&
+    !isFullscreen &&
+    !isFallbackFullscreen &&
+    isFullscreenSupported();
+
+  const handleRestoreExamFullscreenFromWarning = async () => {
+    window.focus();
+    // Always invoke enterFullscreen() FIRST before dismissing the warning overlay
+    await enterFullscreen();
+    if (document.hasFocus() && !isSplitScreenActiveRef.current) {
+      focusLostStartedAtRef.current = null;
+      lastSustainedPenaltyAtRef.current = 0;
+      setFocusLostWarning(null);
+      setViolationAlert(null);
+    }
+  };
+
+  const handleDismissViolationModalWithFullscreen = async () => {
+    window.focus();
+    // Always invoke enterFullscreen() FIRST before closing the violation alert
+    await enterFullscreen();
+    setViolationAlert(null);
+  };
 
   return (
     <div 
       ref={containerRef}
-      className="space-y-4 select-none notranslate cbt-secure-text"
+      className={
+        isFallbackFullscreen
+          ? 'fixed inset-0 z-[55] overflow-y-auto bg-slate-50 px-3 sm:px-6 py-4 space-y-4 select-none notranslate cbt-secure-text'
+          : 'space-y-4 select-none notranslate cbt-secure-text'
+      }
       translate="no"
       onContextMenu={e => e.preventDefault()}
       onCopy={e => e.preventDefault()}
       onCut={e => e.preventDefault()}
       onPaste={e => e.preventDefault()}
     >
-      {/* Full-Screen Anti-Cheat Blackout Overlay (Immediately Hides Questions on Floating Window / Split Screen / Focus Loss) */}
+      {/* Non-Punitive Mandatory Fullscreen Gate (e.g., immediately after mid-exam page reload) */}
+      {needsFullscreenRestoreGate && (
+        <div
+          onClick={() => void enterFullscreen()}
+          className="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-5 select-none cursor-pointer"
+        >
+          <div className="bg-slate-900 border-2 border-blue-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
+            <div className="w-16 h-16 rounded-2xl bg-blue-600/25 border border-blue-400 text-blue-300 flex items-center justify-center mx-auto">
+              <Maximize className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <span className="inline-block text-[11px] font-mono font-bold px-3 py-1 rounded-full bg-blue-600 text-white tracking-wide">
+                MODE LAYAR PENUH WAJIB
+              </span>
+              <h3 className="text-lg font-extrabold text-white tracking-tight">
+                Aktifkan Layar Penuh untuk Melanjutkan
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Ujian <strong>{exam.subjectName}</strong> wajib dikerjakan dalam Mode Layar Penuh (Fullscreen). Jawaban dan sisa waktu Anda tetap aman tersimpan.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                void enterFullscreen();
+              }}
+              className="w-full py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold bg-blue-600 hover:bg-blue-500 text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+            >
+              <Maximize className="w-4 h-4 shrink-0" />
+              <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Anti-Cheat Blackout Overlay (Immediately Hides Questions on Fullscreen Exit / Floating Window / Split Screen / Tab Switch) */}
       {isShieldActive && (
         <div
-          onClick={async () => {
-            window.focus();
-            if (document.hasFocus() && !isSplitScreenActiveRef.current) {
-              focusLostStartedAtRef.current = null;
-              lastSustainedPenaltyAtRef.current = 0;
-              setFocusLostWarning(null);
-              await enterFullscreen();
-            }
-          }}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none"
+          onClick={() => void handleRestoreExamFullscreenFromWarning()}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none cursor-pointer"
         >
           <div className="bg-slate-950/95 border-2 border-rose-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
             <div className="w-16 h-16 rounded-2xl bg-rose-600/25 border border-rose-500 text-rose-400 flex items-center justify-center mx-auto animate-pulse">
@@ -3454,45 +3712,50 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 PELANGGARAN {session.violationsCount || 1} / {schoolSetting.maxViolations || 3}
               </span>
               <h3 className="text-lg font-extrabold text-white tracking-tight">
-                PERINGATAN PELANGGARAN!
+                {focusLostWarning?.isFullscreenExit
+                  ? 'KELUAR DARI MODE LAYAR PENUH!'
+                  : 'PERINGATAN PELANGGARAN!'}
               </h3>
               <p className="text-xs text-rose-100 leading-relaxed">
-                {focusLostWarning?.isSplitScreen
-                  ? 'Terdeteksi mengaktifkan mode Split Screen / mengecilkan layar ujian. Kembalikan browser ujian ke layar penuh dan ketuk layar ini untuk melanjutkan.'
-                  : 'Terdeteksi membuka aplikasi lain / jendela mengambang (Floating Window). Tutup jendela mengambang tersebut dan ketuk layar ini untuk melanjutkan.'}
+                {focusLostWarning?.isFullscreenExit
+                  ? 'Anda terdeteksi keluar dari mode layar penuh (Fullscreen). Pelanggaran telah dicatat dan soal ujian disembunyikan hingga Anda kembali ke layar penuh.'
+                  : focusLostWarning?.isSplitScreen
+                    ? 'Terdeteksi mengaktifkan mode Split Screen / mengecilkan layar ujian. Kembalikan browser ujian ke layar penuh dan ketuk tombol di bawah untuk melanjutkan.'
+                    : focusLostWarning?.reason
+                      ? `${focusLostWarning.reason}. Tutup aplikasi/jendela mengambang dan aktifkan kembali layar penuh untuk melanjutkan.`
+                      : 'Terdeteksi membuka aplikasi lain / jendela mengambang (Floating Window). Tutup jendela mengambang tersebut dan kembali ke layar penuh.'}
               </p>
               <p className="text-[11px] text-amber-300 bg-amber-950/60 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">
-                Soal ujian disembunyikan otomatis. Membiarkan jendela mengambang / Split Screen tetap terbuka lebih dari 5 detik akan dihitung sebagai pelanggaran berikutnya hingga akun terkunci otomatis ({schoolSetting.maxViolations || 3}/{schoolSetting.maxViolations || 3}).
+                Soal ujian disembunyikan otomatis. Mencapai batas <strong>{schoolSetting.maxViolations || 3}/{schoolSetting.maxViolations || 3}</strong> pelanggaran akan langsung mengunci akun ujian Anda.
               </p>
             </div>
             <button
               type="button"
-              onClick={async e => {
+              onClick={e => {
                 e.stopPropagation();
-                window.focus();
-                if (document.hasFocus() && !isSplitScreenActiveRef.current) {
-                  focusLostStartedAtRef.current = null;
-                  lastSustainedPenaltyAtRef.current = 0;
-                  setFocusLostWarning(null);
-                  await enterFullscreen();
-                }
+                void handleRestoreExamFullscreenFromWarning();
               }}
-              className="w-full py-3 px-4 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer"
+              className="w-full py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
             >
-              {focusLostWarning?.isSplitScreen
-                ? 'Saya Sudah Keluar dari Split Screen — Lanjutkan'
-                : 'Tutup Jendela Mengambang & Ketuk untuk Melanjutkan'}
+              <Maximize className="w-4 h-4 shrink-0" />
+              <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* Hard Blocking Warning Modal for Violation 1/3 and 2/3 */}
+      {/* Hard Blocking Full-Screen Warning Modal for Violation 1/3 and 2/3 */}
       {!isShieldActive && violationAlert && violationAlert.show && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4">
-          <div className={`bg-white max-w-md w-full rounded-2xl p-6 shadow-2xl border-2 text-center space-y-4 ${
-            violationAlert.count >= 2 ? 'border-rose-600' : 'border-amber-500'
-          }`}>
+        <div
+          onClick={() => void handleDismissViolationModalWithFullscreen()}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/95 backdrop-blur-md p-4 cursor-pointer"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className={`bg-white max-w-md w-full rounded-2xl p-6 shadow-2xl border-2 text-center space-y-4 cursor-default ${
+              violationAlert.count >= 2 ? 'border-rose-600' : 'border-amber-500'
+            }`}
+          >
             <div className={`w-14 h-14 rounded-2xl flex items-center justify-center mx-auto ${
               violationAlert.count >= 2 ? 'bg-rose-100 text-rose-600' : 'bg-amber-100 text-amber-600'
             }`}>
@@ -3515,17 +3778,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={async () => {
-                setViolationAlert(null);
-                await enterFullscreen();
-              }}
-              className={`w-full py-2.5 px-4 rounded-xl text-xs font-bold text-white shadow-sm transition-colors cursor-pointer ${
+              onClick={() => void handleDismissViolationModalWithFullscreen()}
+              className={`w-full py-3 px-4 rounded-xl text-xs sm:text-sm font-bold text-white shadow-sm transition-colors cursor-pointer flex items-center justify-center gap-2 ${
                 violationAlert.count >= 2
                   ? 'bg-rose-600 hover:bg-rose-700'
                   : 'bg-amber-600 hover:bg-amber-700'
               }`}
             >
-              Saya Mengerti &amp; Lanjutkan Ujian
+              <Maximize className="w-4 h-4 shrink-0" />
+              <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
             </button>
           </div>
         </div>
