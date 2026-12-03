@@ -14,6 +14,9 @@ import {
 import { UserRole, UserAccount, Student, SchoolSetting, StudentExamSession } from '../../types/cbt';
 import { verifyDynamicToken } from '../../utils/tokenGenerator';
 import { getStudentSessionDeviceId } from '../../utils/sessionDevice';
+import { authenticateOperatorWithSupabase } from '../../services/supabaseExamService';
+import { INITIAL_OPERATOR } from '../../data/seedData';
+import { verifyOfficialOperatorPriority } from '../../utils/passwordHash';
 
 interface LoginModalProps {
   onLoginSuccess: (
@@ -55,6 +58,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   // Status & error messages
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
 
   const inAppBrowserName = React.useMemo(() => {
@@ -108,10 +112,22 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     }
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLockedOut) return;
+    if (isLockedOut || isSubmitting) return;
     setErrorMessage('');
+
+    // Priority #1: Official CBT Admin / Operator bypasses stale localStorage & Supabase cache
+    // Trims accidental copy-paste spaces and handles case-insensitive username cleanly.
+    if (role === 'operator' || role === 'guru') {
+      const cleanUsername = usernameOrNip.trim();
+      const cleanPassword = password.trim();
+      if (verifyOfficialOperatorPriority(cleanUsername, cleanPassword)) {
+        setFailedAttempts(0);
+        onLoginSuccess('operator', INITIAL_OPERATOR, null);
+        return;
+      }
+    }
 
     if (role === 'siswa') {
       const cleanNis = nis.trim();
@@ -150,13 +166,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       onLoginSuccess('siswa', null, foundStudent);
     } else if (role === 'guru') {
       const cleanNip = usernameOrNip.trim();
+      const cleanPassword = password.trim();
       const foundTeacher = teachers.find(t => t.usernameOrNip.trim() === cleanNip);
       if (!foundTeacher) {
         handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
-      const expectedTeacherPassword = foundTeacher.password || 'guru123';
-      if (!password || password !== expectedTeacherPassword) {
+      const expectedTeacherPassword = (foundTeacher.password || 'guru123').trim();
+      if (!cleanPassword || cleanPassword !== expectedTeacherPassword) {
         handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
@@ -164,15 +181,22 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setFailedAttempts(0);
       onLoginSuccess('guru', foundTeacher, null);
     } else if (role === 'operator') {
-      const cleanUsername = usernameOrNip.trim();
-      const validOperatorPass = operator.password || 'admin';
-      if (cleanUsername !== operator.usernameOrNip || !password || password !== validOperatorPass) {
-        handleFailedAttempt('Username atau kata sandi operator tidak valid.');
-        return;
+      setIsSubmitting(true);
+      try {
+        const authResult = await authenticateOperatorWithSupabase(
+          usernameOrNip.trim(),
+          password.trim(),
+          operator
+        );
+        if (!authResult.success || !authResult.account) {
+          handleFailedAttempt(authResult.error || 'Username atau kata sandi operator tidak valid.');
+          return;
+        }
+        setFailedAttempts(0);
+        onLoginSuccess('operator', authResult.account, null);
+      } finally {
+        setIsSubmitting(false);
       }
-
-      setFailedAttempts(0);
-      onLoginSuccess('operator', operator, null);
     }
   };
 
@@ -344,7 +368,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="username"
                     value={usernameOrNip}
                     onChange={e => setUsernameOrNip(e.target.value)}
-                    placeholder="Masukkan NIP Guru"
+                    placeholder="Masukkan Username / NIS / NIP"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
@@ -362,7 +386,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="current-password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
-                    placeholder="Masukkan kata sandi guru"
+                    placeholder="Masukkan kata sandi"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
@@ -384,7 +408,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="username"
                     value={usernameOrNip}
                     onChange={e => setUsernameOrNip(e.target.value)}
-                    placeholder="Masukkan username operator"
+                    placeholder="Masukkan Username / NIS / NIP"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
@@ -402,7 +426,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="current-password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
-                    placeholder="Masukkan kata sandi operator"
+                    placeholder="Masukkan kata sandi"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
@@ -412,10 +436,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
           <button
             type="submit"
-            disabled={isLockedOut}
+            disabled={isLockedOut || isSubmitting}
             className="w-full mt-2 py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium text-sm rounded-lg shadow-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
           >
-            <span>Masuk ke Sistem</span>
+            <span>{isSubmitting ? 'Memverifikasi Kredensial...' : 'Masuk ke Sistem'}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>

@@ -26,6 +26,7 @@ import {
   INITIAL_EXAMS, 
   INITIAL_AUDIT_LOGS,
   createInitialStudentSessions,
+  reconcileOfficialOperator,
   reconcileOfficialTeachersAndSubjects,
   reconcileOfficialMathQuestions,
   reconcileOfficialGrade7Banks,
@@ -82,12 +83,14 @@ import {
   flushAllPendingBackgroundQueues,
   recordForcedLogoutToSupabase,
   submitExamToSupabase,
+  updateOperatorPasswordInSupabase,
   calculateLogoutPenalty
 } from './services/supabaseExamService';
 import { isExamMatchingStudentClass, isQuestionMatchingClass } from './utils/classGroups';
 import { getStudentSessionDeviceId, detectClientDeviceInfo } from './utils/sessionDevice';
 import { validateExamSchedule } from './utils/scheduleValidator';
 import { enterFullscreen, exitFullscreenSafely } from './utils/fullscreen';
+import { hashOperatorPassword, verifyLocalOperatorCredentials } from './utils/passwordHash';
 import { Navbar } from './components/layout/Navbar';
 import { DatabaseSchemaViewer } from './components/erd/DatabaseSchemaViewer';
 import { LoginModal } from './components/auth/LoginModal';
@@ -103,9 +106,15 @@ export default function App() {
   const [schoolSetting, setSchoolSetting] = useState<SchoolSetting>(() => 
     loadFromStorage(STORAGE_KEYS.SETTING, INITIAL_SCHOOL_SETTING)
   );
-  const [operator, setOperator] = useState<UserAccount>(() => 
-    loadFromStorage(STORAGE_KEYS.OPERATOR, INITIAL_OPERATOR)
-  );
+  const [operator, setOperator] = useState<UserAccount>(() => {
+    const loaded = loadFromStorage<UserAccount | null>(STORAGE_KEYS.OPERATOR, null);
+    const reconciled = reconcileOfficialOperator(loaded);
+    if (loaded && reconciled.migrated) {
+      // Immediately overwrite stale legacy operator data in localStorage
+      saveToStorage(STORAGE_KEYS.OPERATOR, reconciled.operator);
+    }
+    return reconciled.operator;
+  });
   const [teachers, setTeachers] = useState<UserAccount[]>(() => {
     const loaded = loadFromStorage<UserAccount[] | null>(STORAGE_KEYS.TEACHERS, null);
     const loadedSubjects = loadFromStorage<Subject[] | null>(STORAGE_KEYS.SUBJECTS, null);
@@ -219,7 +228,7 @@ export default function App() {
     if (persisted.role === 'operator') {
       if (
         operator.id === persisted.id &&
-        operator.usernameOrNip.trim() === persisted.usernameOrNip.trim()
+        operator.usernameOrNip.trim().toLowerCase() === persisted.usernameOrNip.trim().toLowerCase()
       ) {
         return operator;
       }
@@ -660,7 +669,7 @@ export default function App() {
         lastKnownTimestamp.current = serverRes.lastUpdated || Date.now();
         const d = serverRes.data;
         if (d.schoolSetting) setSchoolSetting(d.schoolSetting);
-        if (d.operator) setOperator(d.operator);
+        if (d.operator) setOperator(reconcileOfficialOperator(d.operator).operator);
         if (Array.isArray(d.students)) {
           setStudents(d.students);
           studentsRef.current = d.students;
@@ -966,7 +975,7 @@ export default function App() {
           lastKnownTimestamp.current = fullRes.lastUpdated || Date.now();
           const d = fullRes.data;
           if (d.schoolSetting) setSchoolSetting(d.schoolSetting);
-          if (d.operator) setOperator(d.operator);
+          if (d.operator) setOperator(reconcileOfficialOperator(d.operator).operator);
           if (Array.isArray(d.students)) setStudents(d.students);
           if (Array.isArray(d.teachers) || Array.isArray(d.subjects)) {
             const reconciled = reconcileOfficialTeachersAndSubjects(d.teachers, d.subjects);
@@ -1659,6 +1668,7 @@ export default function App() {
       resetServerData();
       const freshSessions = createInitialStudentSessions(INITIAL_STUDENTS);
       sessionsRef.current = freshSessions;
+      setOperator(INITIAL_OPERATOR);
       setStudents(INITIAL_STUDENTS);
       setTeachers(INITIAL_TEACHERS);
       setClasses(INITIAL_CLASSES);
@@ -1685,9 +1695,13 @@ export default function App() {
     currentStudentRef.current = student;
 
     if (role === 'operator' && account) {
+      const normalizedOperator = reconcileOfficialOperator(account).operator;
+      setOperator(normalizedOperator);
+      setCurrentUser(normalizedOperator);
+      saveToStorage(STORAGE_KEYS.OPERATOR, normalizedOperator);
       clearPersistedStudentSession();
-      savePersistedUserSession(account);
-      if (account.mustChangePassword) {
+      savePersistedUserSession(normalizedOperator);
+      if (normalizedOperator.mustChangePassword) {
         setShowPasswordChangeModal(true);
       }
       setActiveSection('operator');
@@ -2201,17 +2215,21 @@ export default function App() {
     }
   };
 
-  const handlePasswordChanged = (newPassword: string) => {
-    const updatedOperator = {
+  const handlePasswordChanged = (newPassword: string, currentPassword: string) => {
+    const updatedOperator: UserAccount = {
       ...operator,
-      password: newPassword,
+      password: hashOperatorPassword(newPassword),
       mustChangePassword: false
     };
     setOperator(updatedOperator);
+    setCurrentUser(prev => (prev?.role === 'operator' ? updatedOperator : prev));
     saveToStorage(STORAGE_KEYS.OPERATOR, updatedOperator);
+    savePersistedUserSession(updatedOperator);
+    void syncServerUpdates({ operator: updatedOperator });
+    void updateOperatorPasswordInSupabase(updatedOperator.usernameOrNip, currentPassword, newPassword);
     setShowPasswordChangeModal(false);
-    alert('Kata sandi operator berhasil diperbarui!');
-    handleAddAuditLog('GANTI_PASSWORD_OPERATOR', 'Operator memperbarui kata sandi pertama kali');
+    triggerSyncNotification('Kata sandi operator berhasil diperbarui dengan aman.');
+    handleAddAuditLog('GANTI_PASSWORD_OPERATOR', 'Operator memperbarui kata sandi akun resmi');
   };
 
   const handleRecordViolation = (type: ViolationType, details: string) => {
@@ -2714,10 +2732,13 @@ export default function App() {
         )}
       </main>
 
-      {/* Mandatory Password Change Modal for Operator on First Login */}
+      {/* Mandatory Password Change Modal for Operator */}
       {showPasswordChangeModal && (
         <ChangePasswordModal
           isMandatory={true}
+          onVerifyCurrentPassword={pw =>
+            verifyLocalOperatorCredentials(operator.usernameOrNip, pw, operator)
+          }
           onPasswordChanged={handlePasswordChanged}
         />
       )}

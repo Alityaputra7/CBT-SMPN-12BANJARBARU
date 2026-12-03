@@ -40,7 +40,7 @@ export const DatabaseSchemaViewer: React.FC = () => {
       columns: [
         { name: 'id', type: 'BIGINT UNSIGNED', key: 'PK', nullable: false, description: 'Primary Key Auto Increment' },
         { name: 'role', type: "ENUM('operator','guru')", nullable: false, description: 'Peran sistem' },
-        { name: 'username_or_nip', type: 'VARCHAR(50)', key: 'UK', nullable: false, description: 'Username operator ("admin") atau NIP guru' },
+        { name: 'username_or_nip', type: 'VARCHAR(50)', key: 'UK', nullable: false, description: 'Username operator resmi atau NIP guru' },
         { name: 'name', type: 'VARCHAR(150)', nullable: false, description: 'Nama lengkap beserta gelar' },
         { name: 'email', type: 'VARCHAR(100)', nullable: true, description: 'Email dinas/pribadi' },
         { name: 'password', type: 'VARCHAR(255)', nullable: false, description: 'Hash bcrypt (cost 12)' },

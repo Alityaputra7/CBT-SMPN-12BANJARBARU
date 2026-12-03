@@ -11,6 +11,15 @@ import {
   StudentExamSession
 } from '../types/cbt';
 import { OFFICIAL_STUDENTS } from './generatedStudents';
+import {
+  OFFICIAL_OPERATOR_ID,
+  OFFICIAL_OPERATOR_USERNAME,
+  OFFICIAL_OPERATOR_FULL_NAME,
+  OFFICIAL_OPERATOR_EMAIL,
+  OFFICIAL_OPERATOR_PASSWORD_STORED,
+  BLOCKED_LEGACY_OPERATOR_USERNAMES,
+  BLOCKED_LEGACY_PASSWORDS,
+} from '../utils/passwordHash';
 
 export const INITIAL_SCHOOL_SETTING: SchoolSetting = {
   id: 'sch-1',
@@ -32,13 +41,63 @@ export const INITIAL_SCHOOL_SETTING: SchoolSetting = {
 };
 
 export const INITIAL_OPERATOR: UserAccount = {
-  id: 'usr-admin',
+  id: OFFICIAL_OPERATOR_ID,
   role: 'operator',
-  usernameOrNip: 'admin',
-  name: 'Dwi Setyarini, S.Pd. (Koordinator CBT)',
-  email: 'dwi.setyarini@smpn12bjb.sch.id',
-  mustChangePassword: true
+  usernameOrNip: OFFICIAL_OPERATOR_USERNAME,
+  name: OFFICIAL_OPERATOR_FULL_NAME,
+  email: OFFICIAL_OPERATOR_EMAIL,
+  password: OFFICIAL_OPERATOR_PASSWORD_STORED,
+  mustChangePassword: false
 };
+
+/**
+ * Reconciles persisted operator state (localStorage / server store) so any legacy
+ * weak credential (`admin` / `123456` / missing password) is automatically replaced
+ * with the official Koordinator CBT SMPN 12 Banjarbaru account.
+ */
+export function reconcileOfficialOperator(existing?: UserAccount | null): {
+  operator: UserAccount;
+  migrated: boolean;
+} {
+  if (!existing || existing.role !== 'operator') {
+    return { operator: INITIAL_OPERATOR, migrated: true };
+  }
+
+  const cleanUsername = (existing.usernameOrNip || '').trim();
+  const cleanPassword = (existing.password || '').trim();
+  const isLegacyUsername =
+    !cleanUsername ||
+    BLOCKED_LEGACY_OPERATOR_USERNAMES.has(cleanUsername.toLowerCase()) ||
+    cleanUsername !== OFFICIAL_OPERATOR_USERNAME;
+  const isLegacyOrMissingPassword =
+    !cleanPassword || BLOCKED_LEGACY_PASSWORDS.has(cleanPassword.toLowerCase());
+
+  if (isLegacyUsername || isLegacyOrMissingPassword) {
+    return { operator: INITIAL_OPERATOR, migrated: true };
+  }
+
+  const normalizedName =
+    existing.name && !existing.name.includes('Dwi Setyarini')
+      ? existing.name
+      : OFFICIAL_OPERATOR_FULL_NAME;
+  const needsMetadataUpdate =
+    existing.name !== normalizedName ||
+    existing.id !== OFFICIAL_OPERATOR_ID ||
+    existing.mustChangePassword === true;
+
+  return {
+    operator: {
+      ...existing,
+      id: OFFICIAL_OPERATOR_ID,
+      role: 'operator',
+      usernameOrNip: OFFICIAL_OPERATOR_USERNAME,
+      name: normalizedName,
+      email: existing.email || OFFICIAL_OPERATOR_EMAIL,
+      mustChangePassword: false,
+    },
+    migrated: needsMetadataUpdate,
+  };
+}
 
 export const INITIAL_TEACHERS: UserAccount[] = [
   {
@@ -245,7 +304,7 @@ export const INITIAL_AUDIT_LOGS: AuditLog[] = [
   {
     id: 'log-1',
     userRole: 'operator',
-    userIdentifier: 'admin',
+    userIdentifier: OFFICIAL_OPERATOR_USERNAME,
     action: 'JADWAL_UJIAN_DIBUAT',
     details: 'Membuat jadwal UAS Matematika Kelas VII (VII-A, VII-B)',
     ipAddress: '192.168.1.10',
@@ -263,7 +322,7 @@ export const INITIAL_AUDIT_LOGS: AuditLog[] = [
   {
     id: 'log-3',
     userRole: 'operator',
-    userIdentifier: 'admin',
+    userIdentifier: OFFICIAL_OPERATOR_USERNAME,
     action: 'TOKEN_DINAMIS_AKTIF',
     details: 'Inisialisasi rotasi token 5-menitan untuk server CBT',
     ipAddress: '192.168.1.10',

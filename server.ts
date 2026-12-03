@@ -17,6 +17,7 @@ import {
   INITIAL_QUESTION_BANK,
   createInitialStudentSessions,
   INITIAL_AUDIT_LOGS,
+  reconcileOfficialOperator,
   reconcileOfficialTeachersAndSubjects,
   reconcileOfficialMathQuestions,
   reconcileOfficialGrade7Banks,
@@ -90,6 +91,7 @@ try {
       inMemoryStore = parsed.data;
       storeVersion = parsed.version || 1;
       lastUpdated = parsed.lastUpdated || Date.now();
+      const operatorReconciled = reconcileOfficialOperator(inMemoryStore.operator);
       const diskReconciled = reconcileOfficialTeachersAndSubjects(
         inMemoryStore.teachers,
         inMemoryStore.subjects
@@ -122,6 +124,7 @@ try {
         infPrakaryaReconciled.questionBank
       );
       if (
+        operatorReconciled.migrated ||
         diskReconciled.migrated ||
         mathReconciled.migrated ||
         grade7Reconciled.migrated ||
@@ -131,6 +134,7 @@ try {
         infPrakaryaReconciled.migrated ||
         weightsReconciled.migrated
       ) {
+        inMemoryStore.operator = operatorReconciled.operator;
         inMemoryStore.teachers = diskReconciled.teachers;
         inMemoryStore.subjects = diskReconciled.subjects;
         inMemoryStore.questionBank = weightsReconciled.questionBank;
@@ -138,7 +142,7 @@ try {
         storeVersion++;
         lastUpdated = Date.now();
         saveStoreToDisk();
-        console.log('[CBT Server] Migrated legacy teachers/subjects/question banks & automatic weights on disk to latest official database');
+        console.log('[CBT Server] Migrated legacy operator/teachers/subjects/question banks & automatic weights on disk to latest official database');
       }
       console.log(`[CBT Server] Loaded existing shared database from ${DATA_FILE} (Version ${storeVersion})`);
     } else {

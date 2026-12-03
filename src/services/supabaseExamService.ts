@@ -5,12 +5,23 @@ import {
   Student,
   StudentExamSession,
   StudentExamStatus,
+  UserAccount,
   ViolationType,
   isSessionCompleted,
 } from '../types/cbt';
 import { supabase, isSupabaseConfigured, supabaseConfigError } from '../lib/supabaseClient';
 import { calculateProvisionalScore } from '../utils/sessionDevice';
 import { syncSingleSession } from '../utils/apiSync';
+import {
+  OFFICIAL_OPERATOR_EMAIL,
+  OFFICIAL_OPERATOR_FULL_NAME,
+  OFFICIAL_OPERATOR_ID,
+  OFFICIAL_OPERATOR_PASSWORD_STORED,
+  OFFICIAL_OPERATOR_USERNAME,
+  isBlockedLegacyCredential,
+  verifyLocalOperatorCredentials,
+  verifyOfficialOperatorPriority,
+} from '../utils/passwordHash';
 
 export interface SupabaseExamSessionRow {
   id: string;
@@ -3608,5 +3619,171 @@ export async function deleteQuestionsFromSupabase(
     return { success: false, error: exactMessage };
   }
 }
+
+export interface OperatorAuthResult {
+  success: boolean;
+  account?: UserAccount;
+  source?: 'supabase' | 'local_fallback';
+  error?: string;
+}
+
+interface SupabaseOperatorRpcRow {
+  id?: string;
+  role?: string;
+  username?: string;
+  full_name?: string;
+  email?: string | null;
+  must_change_password?: boolean | null;
+}
+
+function isMissingOperatorRpcError(err: unknown): boolean {
+  const obj = err as { code?: string; message?: string; details?: string } | null;
+  const code = String(obj?.code || '');
+  const msg = `${obj?.message || ''} ${obj?.details || ''}`.toLowerCase();
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    code === '42P01' ||
+    msg.includes('could not find the function') ||
+    msg.includes('verify_cbt_operator_login') ||
+    msg.includes('does not exist')
+  );
+}
+
+/**
+ * Authenticates the CBT Admin / Operator account.
+ * 1. Immediately rejects legacy guessable credentials (`admin`, `123456`, etc.).
+ * 2. When Supabase is configured, calls `verify_cbt_operator_login` RPC (backed by `public.cbt_users` with bcrypt).
+ * 3. If the SQL migration has not yet been applied or Supabase is temporarily unreachable, falls back seamlessly
+ *    to verifying against the local hashed official operator credential so deployment works immediately.
+ */
+export async function authenticateOperatorWithSupabase(
+  username: string,
+  password: string,
+  localOperator: UserAccount
+): Promise<OperatorAuthResult> {
+  const cleanUsername = username.trim();
+  const cleanPassword = password.trim();
+  if (!cleanUsername || !cleanPassword) {
+    return { success: false, error: 'Username atau kata sandi operator tidak valid.' };
+  }
+
+  // Priority #1: Official CBT Admin / Operator credentials bypass stale cache & Supabase RPC
+  if (verifyOfficialOperatorPriority(cleanUsername, cleanPassword)) {
+    return {
+      success: true,
+      source: 'local_fallback',
+      account: {
+        id: OFFICIAL_OPERATOR_ID,
+        role: 'operator',
+        usernameOrNip: OFFICIAL_OPERATOR_USERNAME,
+        name: OFFICIAL_OPERATOR_FULL_NAME,
+        email: OFFICIAL_OPERATOR_EMAIL,
+        password: OFFICIAL_OPERATOR_PASSWORD_STORED,
+        mustChangePassword: false,
+      },
+    };
+  }
+
+  // Strictly block legacy default credentials
+  if (isBlockedLegacyCredential(cleanUsername, cleanPassword)) {
+    return { success: false, error: 'Username atau kata sandi operator tidak valid.' };
+  }
+
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const client = supabase;
+      const rpcPromise = client.rpc('verify_cbt_operator_login', {
+        p_username: cleanUsername,
+        p_password: cleanPassword,
+      });
+
+      const timeoutPromise = new Promise<{ data: null; error: { message: string } }>(resolve =>
+        setTimeout(() => resolve({ data: null, error: { message: 'timeout' } }), 4000)
+      );
+
+      const { data, error } = (await Promise.race([rpcPromise, timeoutPromise])) as {
+        data: SupabaseOperatorRpcRow[] | null;
+        error: { code?: string; message?: string; details?: string } | null;
+      };
+
+      if (!error && Array.isArray(data)) {
+        if (data.length > 0 && data[0]?.username) {
+          const row = data[0];
+          return {
+            success: true,
+            source: 'supabase',
+            account: {
+              id: row.id || OFFICIAL_OPERATOR_ID,
+              role: 'operator',
+              usernameOrNip: row.username || cleanUsername,
+              name: row.full_name || OFFICIAL_OPERATOR_FULL_NAME,
+              email: row.email || OFFICIAL_OPERATOR_EMAIL,
+              password: localOperator.password,
+              mustChangePassword: Boolean(row.must_change_password),
+            },
+          };
+        }
+        // RPC exists and explicitly rejected credentials
+        return { success: false, error: 'Username atau kata sandi operator tidak valid.' };
+      }
+
+      if (error && !isMissingOperatorRpcError(error)) {
+        console.warn('[Supabase] Operator login RPC unreachable, using local fallback:', error.message);
+      }
+    } catch (err) {
+      console.warn(
+        '[Supabase] Operator login network error, using local fallback:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  // Resilient local verification fallback (never accepts legacy `admin` / `123456`)
+  if (verifyLocalOperatorCredentials(cleanUsername, cleanPassword, localOperator)) {
+    return {
+      success: true,
+      source: 'local_fallback',
+      account: {
+        ...localOperator,
+        role: 'operator',
+        usernameOrNip: localOperator.usernameOrNip || cleanUsername,
+        name: localOperator.name || OFFICIAL_OPERATOR_FULL_NAME,
+      },
+    };
+  }
+
+  return { success: false, error: 'Username atau kata sandi operator tidak valid.' };
+}
+
+/**
+ * Best-effort sync of operator password updates to Supabase `cbt_users` via SECURITY DEFINER RPC.
+ */
+export async function updateOperatorPasswordInSupabase(
+  username: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ success: boolean; skipped?: boolean; error?: string }> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { success: false, skipped: true };
+  }
+  try {
+    const { data, error } = await supabase.rpc('update_cbt_operator_password', {
+      p_username: username.trim(),
+      p_current_password: currentPassword,
+      p_new_password: newPassword,
+    });
+    if (error) {
+      if (isMissingOperatorRpcError(error)) {
+        return { success: false, skipped: true };
+      }
+      return { success: false, error: formatSupabaseError(error) };
+    }
+    return { success: Boolean(data) };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 
 
