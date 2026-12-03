@@ -164,6 +164,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [isRefreshingSupabase, setIsRefreshingSupabase] = useState<boolean>(false);
   const [isRefreshingSchedules, setIsRefreshingSchedules] = useState<boolean>(false);
   const [busyScheduleId, setBusyScheduleId] = useState<string | null>(null);
+  const lastTabRefreshAtRef = React.useRef<number>(0);
 
   // Reset Exam Results Modal States
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
@@ -365,10 +366,15 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   }, []);
 
   useEffect(() => {
+    const now = Date.now();
+    // Avoid spamming full-table Supabase reads when Operator rapidly toggles tabs (min 8s cooldown; Realtime keeps data live)
+    if (now - lastTabRefreshAtRef.current < 8000) return;
     if ((activeTab === 'results' || activeTab === 'monitoring') && onRefreshFromSupabase) {
+      lastTabRefreshAtRef.current = now;
       void onRefreshFromSupabase();
     }
     if (activeTab === 'schedules' && onRefreshSchedulesFromSupabase) {
+      lastTabRefreshAtRef.current = now;
       void onRefreshSchedulesFromSupabase();
     }
   }, [activeTab]);
@@ -984,7 +990,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       if (changedSessions.length > 0) {
         onUpdateSessions(nextSessions);
         if (isSupabaseConfigured) {
-          await syncMultipleSessionsWithDetails(changedSessions);
+          await syncMultipleSessionsWithDetails(changedSessions, {
+            batchSize: 15,
+            batchDelayMs: 500,
+          });
         }
         onAddAuditLog(
           'HITUNG_ULANG_NILAI_TERSIMPAN',
@@ -1485,8 +1494,13 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         : questionBank.questions.length;
 
                       const totalQ = examQuestionsCount > 0 ? examQuestionsCount : (s.totalQuestions || matchingExam?.totalQuestions || 25);
-                      const isSessionLocked = s.isLocked || s.status === 'locked';
                       const isSessionDone = isSessionCompleted(s.status);
+                      const floatingWindowCountNum = Math.max(0, s.floatingWindowCount || 0);
+                      const isAutoSubmittedFloating =
+                        isSessionDone &&
+                        (floatingWindowCountNum >= 3 ||
+                          Boolean(s.lockReason?.toLowerCase().includes('floating window')));
+                      const isSessionLocked = !isSessionDone && (s.isLocked || s.status === 'locked');
                       const cooldownRemainingSec =
                         !isSessionLocked &&
                         !isSessionDone &&
@@ -1505,12 +1519,15 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         isInCooldown && Boolean(s.lockReason?.includes('Masa Tunggu'));
                       const isAutoSubmittedLogout =
                         isSessionDone &&
+                        !isAutoSubmittedFloating &&
                         (logoutCountNum >= 3 || Boolean(s.lockReason?.includes('3x keluar akun')));
                       const canResetAccount =
                         isSessionLocked ||
+                        isAutoSubmittedFloating ||
                         isInCooldown ||
                         lockCountNum > 0 ||
                         logoutCountNum > 0 ||
+                        floatingWindowCountNum > 0 ||
                         s.violationsCount > 0 ||
                         s.status !== 'not_started' ||
                         isSessionDone ||
@@ -1523,7 +1540,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         <tr
                           key={`${s.nis}_${s.examId}_${s.id}`}
                           className={`hover:bg-slate-50/60 ${
-                            isSessionLocked
+                            isSessionLocked || isAutoSubmittedFloating
                               ? 'bg-rose-50/50'
                               : isInCooldown
                                 ? 'bg-amber-50/50'
@@ -1535,7 +1552,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             <div className="flex items-center gap-2">
                               <span
                                 className={`w-2 h-2 rounded-full shrink-0 ${
-                                  isSessionLocked
+                                  isSessionLocked || isAutoSubmittedFloating
                                     ? 'bg-rose-500'
                                     : isInCooldown
                                       ? 'bg-amber-500 animate-pulse'
@@ -1567,7 +1584,20 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                           </td>
                           <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">{s.className}</td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
-                            {(isSessionLocked || s.violationsCount >= maxViolationsAllowed) ? (
+                            {isAutoSubmittedFloating ? (
+                              <div className="flex flex-col items-start gap-0.5">
+                                <span
+                                  className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-800 bg-rose-100 border border-rose-300 px-2 py-0.5 rounded"
+                                  title={s.lockReason || 'Terkunci & Dikumpulkan Otomatis (3x Pelanggaran Floating Window)'}
+                                >
+                                  <ShieldAlert className="w-3 h-3 text-rose-600 shrink-0" />
+                                  Auto-Submit (3x Floating Window)
+                                </span>
+                                <span className="text-[10px] font-semibold text-rose-600">
+                                  Terkunci &amp; Dikumpulkan Otomatis · Nilai Tercatat
+                                </span>
+                              </div>
+                            ) : (isSessionLocked || (!isSessionDone && s.violationsCount >= maxViolationsAllowed)) ? (
                               <div className="flex flex-col items-start gap-0.5">
                                 <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-100 border border-rose-300 px-2 py-0.5 rounded">
                                   <ShieldAlert className="w-3 h-3" /> Terkunci ({s.violationsCount}/{maxViolationsAllowed})
@@ -1616,9 +1646,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                                 <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
                                   <Clock className="w-3 h-3" /> Sedang Mengerjakan
                                 </span>
-                                {(lockCountNum > 0 || logoutCountNum > 0) && (
+                                {(lockCountNum > 0 || logoutCountNum > 0 || floatingWindowCountNum > 0) && (
                                   <span className="text-[10px] text-slate-500">
                                     {[
+                                      floatingWindowCountNum > 0 ? `Floating: ${floatingWindowCountNum}/3` : '',
                                       lockCountNum > 0 ? `Blokir: ${lockCountNum}x` : '',
                                       logoutCountNum > 0 ? `Logout: ${logoutCountNum}x` : '',
                                     ].filter(Boolean).join(' · ')}
@@ -1647,15 +1678,24 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             <div className="flex flex-col items-start gap-0.5">
                               <span
                                 className={`font-mono font-bold px-2 py-0.5 rounded text-[11px] border ${
-                                  isSessionLocked || s.violationsCount >= maxViolationsAllowed
+                                  isSessionLocked || isAutoSubmittedFloating || s.violationsCount >= maxViolationsAllowed
                                     ? 'bg-rose-100 text-rose-800 border-rose-300'
-                                    : s.violationsCount > 0 || logoutCountNum > 0
+                                    : s.violationsCount > 0 || logoutCountNum > 0 || floatingWindowCountNum > 0
                                       ? 'bg-amber-100 text-amber-800 border-amber-300'
                                       : 'bg-slate-50 text-slate-500 border-slate-200'
                                 }`}
                               >
                                 {s.violationsCount}/{maxViolationsAllowed}
                               </span>
+                              {floatingWindowCountNum > 0 && (
+                                <span
+                                  className={`text-[10px] font-mono font-semibold ${
+                                    floatingWindowCountNum >= 3 ? 'text-rose-700' : 'text-amber-700'
+                                  }`}
+                                >
+                                  Floating: {floatingWindowCountNum}/3
+                                </span>
+                              )}
                               {lockCountNum > 0 && (
                                 <span className="text-[10px] font-mono text-slate-500">
                                   Blokir: {lockCountNum}x
@@ -1679,7 +1719,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
                             <div className="flex items-center justify-end gap-1.5">
-                              {(isSessionLocked || s.violationsCount >= maxViolationsAllowed) ? (
+                              {!isSessionDone && (isSessionLocked || s.violationsCount >= maxViolationsAllowed) ? (
                                 <button
                                   onClick={() => void handleUnlockSession(s.id, s.studentName)}
                                   disabled={isUnlockingId === s.id}
@@ -1756,7 +1796,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                       className={`p-2.5 rounded-lg border text-[11px] flex items-start justify-between gap-2 ${
                         v.actionTaken === 'OPERATOR_UNLOCK'
                           ? 'bg-emerald-50/70 border-emerald-200'
-                          : v.actionTaken.startsWith('AUTO_LOCK')
+                          : v.actionTaken.startsWith('AUTO_LOCK') || v.actionTaken.startsWith('AUTO_SUBMIT')
                             ? 'bg-rose-50/70 border-rose-200'
                             : 'bg-amber-50/60 border-amber-200'
                       }`}
@@ -2898,9 +2938,20 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         </td>
                         <td className="py-2 px-3 text-center">
                           {r.statusCode === 'completed' ? (
-                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
-                              {r.statusLabel}
-                            </span>
+                            <div className="flex flex-col items-center gap-0.5">
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                                {r.statusLabel}
+                              </span>
+                              {((r.rawSession?.floatingWindowCount || 0) >= 3 ||
+                                Boolean(r.rawSession?.lockReason?.toLowerCase().includes('floating window'))) && (
+                                <span
+                                  className="text-[9px] font-bold text-rose-700 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded whitespace-nowrap"
+                                  title={r.rawSession?.lockReason}
+                                >
+                                  Auto-Submit (3x Floating)
+                                </span>
+                              )}
+                            </div>
                           ) : r.statusCode === 'locked' ? (
                             <span className="text-[10px] font-bold text-rose-700 bg-rose-100 border border-rose-200 px-2 py-0.5 rounded">
                               {r.statusLabel}

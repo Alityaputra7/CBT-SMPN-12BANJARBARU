@@ -31,6 +31,7 @@ export interface SupabaseExamSessionRow {
   final_score: number;
   is_passed: boolean;
   violation_count: number;
+  floating_window_count?: number | null;
   is_locked: boolean;
   lock_reason: string | null;
   lock_count?: number | null;
@@ -77,6 +78,9 @@ export interface SubmitExamResult {
 }
 
 export const PENDING_SUBMISSIONS_STORAGE_KEY = 'cbt_pending_submissions';
+
+export const FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON =
+  'Terkunci & Dikumpulkan Otomatis (3x Pelanggaran Floating Window)';
 
 export const FRIENDLY_OFFLINE_SUBMIT_MESSAGE =
   "Koneksi internet terputus. Jawaban Anda sudah aman tersimpan di HP ini. Aktifkan kembali internet/Wi-Fi lalu tekan 'Coba Kirim Lagi', atau sistem akan mengirimnya otomatis begitu sinyal kembali.";
@@ -199,13 +203,13 @@ export function calculateLogoutPenalty(
 }
 
 function normalizeStatus(rawStatus?: string | null, isLocked?: boolean): StudentExamStatus {
-  if (isLocked) return 'locked';
   const s = (rawStatus || 'not_started').toLowerCase().trim();
-  if (s === 'sedang_mengerjakan' || s === 'in_progress') return 'in_progress';
+  // Always preserve completed/submitted statuses even when is_locked=true (e.g. 3x Floating Window Auto-Submit)
   if (s === 'selesai' || s === 'completed') return 'completed';
   if (s === 'submitted') return 'submitted';
   if (s === 'force_submitted') return 'force_submitted';
-  if (s === 'terkunci' || s === 'locked') return 'locked';
+  if (isLocked || s === 'terkunci' || s === 'locked') return 'locked';
+  if (s === 'sedang_mengerjakan' || s === 'in_progress') return 'in_progress';
   return 'not_started';
 }
 
@@ -288,7 +292,11 @@ export function mapSessionToSupabaseRow(
     class_name: session.className || '',
     exam_id: resolvedExamId,
     exam_title: session.examTitle || '',
-    status: session.isLocked ? 'locked' : session.status,
+    status: isSessionCompleted(session.status)
+      ? session.status
+      : session.isLocked
+        ? 'locked'
+        : session.status,
     answered_count: answeredCount,
     ...(totalQuestions > 0 ? { total_questions: Math.round(totalQuestions) } : {}),
     score: roundNumericScore(session.finalScore),
@@ -297,6 +305,7 @@ export function mapSessionToSupabaseRow(
     final_score: roundNumericScore(session.finalScore),
     is_passed: Boolean(session.isPassed),
     violation_count: Math.max(0, Math.round(Number(session.violationsCount) || 0)),
+    floating_window_count: Math.max(0, Math.round(Number(session.floatingWindowCount) || 0)),
     is_locked: Boolean(session.isLocked || session.status === 'locked'),
     lock_reason: session.lockReason || null,
     lock_count: Math.max(0, Math.round(Number(session.lockCount) || 0)),
@@ -342,6 +351,7 @@ export function mapSupabaseRowToSession(row: SupabaseExamSessionRow): StudentExa
     submittedAt: row.submitted_at || undefined,
     timeRemainingSeconds: Number(row.time_remaining_seconds ?? 5400),
     violationsCount: Number(row.violation_count ?? 0),
+    floatingWindowCount: Math.max(0, Math.round(Number(row.floating_window_count ?? 0))),
     isLocked: isLockedFlag,
     lockReason: row.lock_reason || undefined,
     lockCount: Math.max(0, Math.round(Number(row.lock_count ?? 0))),
@@ -402,6 +412,20 @@ function isNetworkFailureError(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return true;
   }
+  if (err && typeof err === 'object') {
+    const status = Number(
+      (err as { status?: unknown; statusCode?: unknown }).status ??
+        (err as { statusCode?: unknown }).statusCode ??
+        0
+    );
+    if (status === 429 || status === 502 || status === 503 || status === 504) {
+      return true;
+    }
+    const code = String((err as { code?: unknown }).code || '').toLowerCase();
+    if (code === '429' || code === '503' || code === '502' || code === '504') {
+      return true;
+    }
+  }
   const msg =
     typeof err === 'string'
       ? err
@@ -423,12 +447,72 @@ function isNetworkFailureError(err: unknown): boolean {
     lower.includes('aborted') ||
     lower.includes('econnreset') ||
     lower.includes('socket hang up') ||
-    lower.includes('offline')
+    lower.includes('offline') ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit') ||
+    lower.includes('service unavailable') ||
+    lower.includes('bad gateway') ||
+    lower.includes('gateway timeout') ||
+    lower.includes('connection pool') ||
+    lower.includes('429') ||
+    lower.includes('503')
   );
 }
 
 function waitMs(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Wraps any Supabase read/write call with automatic retry + random jitter
+ * for transient network/rate-limit errors (`Load failed`, `Failed to fetch`,
+ * `NetworkError`, HTTP `429` / `503`).
+ * Delay formula: `(attempt * 1500) + Math.random() * 1000` ms.
+ */
+export async function withNetworkRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 4
+): Promise<T> {
+  let attempt = 0;
+  let lastResult: T | undefined;
+  let lastThrown: unknown;
+  let hasResult = false;
+
+  while (attempt <= maxRetries) {
+    try {
+      const result = await fn();
+      lastResult = result;
+      hasResult = true;
+
+      // Supabase SDK resolves `{ data, error }` instead of throwing; inspect `.error`
+      const resultError =
+        result && typeof result === 'object' && 'error' in result
+          ? (result as { error?: unknown }).error
+          : null;
+
+      if (!resultError || !isNetworkFailureError(resultError)) {
+        return result;
+      }
+
+      if (attempt >= maxRetries) {
+        return result;
+      }
+    } catch (err) {
+      lastThrown = err;
+      if (!isNetworkFailureError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+    }
+
+    attempt += 1;
+    const jitteredDelayMs = Math.round(attempt * 1500 + Math.random() * 1000);
+    await waitMs(jitteredDelayMs);
+  }
+
+  if (hasResult) {
+    return lastResult as T;
+  }
+  throw lastThrown;
 }
 
 /**
@@ -498,7 +582,8 @@ function buildCompactSubmitRow(
     final_score: roundNumericScore(session.finalScore),
     is_passed: Boolean(session.isPassed),
     violation_count: Math.max(0, Math.round(Number(session.violationsCount) || 0)),
-    is_locked: false,
+    floating_window_count: Math.max(0, Math.round(Number(session.floatingWindowCount) || 0)),
+    is_locked: Boolean(session.isLocked),
     lock_reason: session.lockReason || null,
     lock_count: Math.max(0, Math.round(Number(session.lockCount) || 0)),
     logout_count: Math.max(0, Math.round(Number(session.logoutCount) || 0)),
@@ -514,11 +599,63 @@ function buildCompactSubmitRow(
   };
 }
 
+function isMissingFloatingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    (err.code === 'PGRST204' || err.code === '42703' || msg.includes('column')) &&
+    msg.includes('floating_window_count')
+  );
+}
+
 /**
- * Lightweight upsert for final exam submission:
- * Omits `.select()` response echo so slow Edge connections don't re-download all essay answers.
+ * Builds an ultra-lightweight delta payload for periodic 60s+jitter student progress sync.
+ * Sends ONLY essential identity & live progress columns (`answers_json`, `current_question_index`,
+ * `answered_count`, provisional score, `time_remaining_seconds`, `status`, `is_online`, `last_heartbeat`, `updated_at`)
+ * — strictly excludes question texts, images, verbose device info, and operator-controlled lock/cooldown flags.
  */
-async function upsertCompactSubmitRow(row: Partial<SupabaseExamSessionRow>) {
+function buildLightweightProgressRow(
+  session: StudentExamSession,
+  totalQuestions = 0
+): Partial<SupabaseExamSessionRow> {
+  const nowIso = normalizeIsoTimestamp(session.updatedAt) || new Date().toISOString();
+  const compactAnswers = buildCompactAnswersJson(session.answers);
+  const answeredCount = countAnsweredQuestions(compactAnswers);
+  const resolvedNis = (session.nis || session.studentId || '').trim();
+  const resolvedExamId = (session.examId || 'ex-mat-2026').trim();
+  const deterministicId = buildDeterministicSessionId(resolvedNis, resolvedExamId);
+
+  return {
+    id: deterministicId,
+    student_id: session.studentId || resolvedNis,
+    student_nis: resolvedNis,
+    nis: resolvedNis,
+    exam_id: resolvedExamId,
+    status: session.status,
+    answers_json: compactAnswers,
+    current_question_index: Math.max(0, Math.round(Number(session.currentQuestionIndex) || 0)),
+    answered_count: answeredCount,
+    ...(totalQuestions > 0 ? { total_questions: Math.round(totalQuestions) } : {}),
+    score: roundNumericScore(session.finalScore),
+    score_pg: roundNumericScore(session.scorePg),
+    score_essay: roundNumericScore(session.scoreEssay),
+    final_score: roundNumericScore(session.finalScore),
+    is_passed: Boolean(session.isPassed),
+    time_remaining_seconds: Math.max(0, Math.round(Number(session.timeRemainingSeconds) || 0)),
+    is_online: Boolean(session.isOnline),
+    last_heartbeat: Math.round(Number(session.lastHeartbeat) || Date.now()),
+    updated_at: nowIso,
+  };
+}
+
+/**
+ * Lightweight upsert for final exam submission or periodic progress delta:
+ * Omits `.select()` response echo so slow Edge/congested networks don't re-download answers.
+ */
+async function upsertCompactSubmitRow(
+  row: Partial<SupabaseExamSessionRow>,
+  options: { useRetry?: boolean } = { useRetry: true }
+) {
   if (!supabase) {
     return {
       error: {
@@ -529,27 +666,42 @@ async function upsertCompactSubmitRow(row: Partial<SupabaseExamSessionRow>) {
     };
   }
 
-  let res = await supabase
-    .from('cbt_exam_sessions')
-    .upsert(row, { onConflict: 'nis,exam_id' });
-
-  if (
-    res.error &&
-    (res.error.code === '42P10' ||
-      res.error.code === '23505' ||
-      res.error.message?.includes('ON CONFLICT'))
-  ) {
-    res = await supabase
+  const client = supabase;
+  const runOnce = async () => {
+    let payload = row;
+    let res = await client
       .from('cbt_exam_sessions')
-      .upsert(row, { onConflict: 'id' });
-  }
+      .upsert(payload, { onConflict: 'nis,exam_id' });
 
-  return res;
+    if (isMissingFloatingColumnError(res.error)) {
+      const { floating_window_count: _ignored, ...fallbackRow } = payload;
+      void _ignored;
+      payload = fallbackRow;
+      res = await client
+        .from('cbt_exam_sessions')
+        .upsert(payload, { onConflict: 'nis,exam_id' });
+    }
+
+    if (
+      res.error &&
+      (res.error.code === '42P10' ||
+        res.error.code === '23505' ||
+        res.error.message?.includes('ON CONFLICT'))
+    ) {
+      res = await client
+        .from('cbt_exam_sessions')
+        .upsert(payload, { onConflict: 'id' });
+    }
+
+    return res;
+  };
+
+  return options.useRetry ? withNetworkRetry(runOnce, 4) : runOnce();
 }
 
 /**
  * Shared upsert helper: prioritizes composite (nis, exam_id) conflict key,
- * and falls back to primary key `id` if DB constraint hasn't been created yet.
+ * wrapped in automatic jittered retry for transient network / 429 / 503 errors.
  */
 async function upsertSessionRow(row: SupabaseExamSessionRow) {
   if (!supabase) {
@@ -563,26 +715,41 @@ async function upsertSessionRow(row: SupabaseExamSessionRow) {
     };
   }
 
-  let res = await supabase
-    .from('cbt_exam_sessions')
-    .upsert(row, { onConflict: 'nis,exam_id' })
-    .select()
-    .maybeSingle();
-
-  if (
-    res.error &&
-    (res.error.code === '42P10' ||
-      res.error.code === '23505' ||
-      res.error.message?.includes('ON CONFLICT'))
-  ) {
-    res = await supabase
+  const client = supabase;
+  return withNetworkRetry(async () => {
+    let payload: Partial<SupabaseExamSessionRow> = row;
+    let res = await client
       .from('cbt_exam_sessions')
-      .upsert(row, { onConflict: 'id' })
+      .upsert(payload, { onConflict: 'nis,exam_id' })
       .select()
       .maybeSingle();
-  }
 
-  return res;
+    if (isMissingFloatingColumnError(res.error)) {
+      const { floating_window_count: _ignored, ...fallbackRow } = payload;
+      void _ignored;
+      payload = fallbackRow;
+      res = await client
+        .from('cbt_exam_sessions')
+        .upsert(payload, { onConflict: 'nis,exam_id' })
+        .select()
+        .maybeSingle();
+    }
+
+    if (
+      res.error &&
+      (res.error.code === '42P10' ||
+        res.error.code === '23505' ||
+        res.error.message?.includes('ON CONFLICT'))
+    ) {
+      res = await client
+        .from('cbt_exam_sessions')
+        .upsert(payload, { onConflict: 'id' })
+        .select()
+        .maybeSingle();
+    }
+
+    return res;
+  }, 4);
 }
 
 /**
@@ -756,6 +923,8 @@ export async function submitExamToSupabase(params: {
   exam: ExamSchedule;
   forcedStatus?: 'completed' | 'force_submitted';
   customLockReason?: string;
+  keepLocked?: boolean;
+  floatingWindowCount?: number;
   onRetryStatus?: (attempt: number, maxAttempts: number, statusMessage: string) => void;
 }): Promise<SubmitExamResult> {
   const {
@@ -764,6 +933,8 @@ export async function submitExamToSupabase(params: {
     exam,
     forcedStatus = 'completed',
     customLockReason,
+    keepLocked = false,
+    floatingWindowCount,
     onRetryStatus,
   } = params;
   const compactAnswers = buildCompactAnswersJson(session.answers || {});
@@ -774,6 +945,10 @@ export async function submitExamToSupabase(params: {
   );
   const nowIso = new Date().toISOString();
   const kkm = exam.kkm || 75;
+  const resolvedFloatingCount =
+    typeof floatingWindowCount === 'number'
+      ? Math.max(0, Math.round(floatingWindowCount))
+      : Math.max(0, Math.round(Number(session.floatingWindowCount) || 0));
 
   const completedSession: StudentExamSession = {
     ...session,
@@ -791,7 +966,8 @@ export async function submitExamToSupabase(params: {
     scoreEssay,
     finalScore,
     isPassed: finalScore >= kkm,
-    isLocked: false,
+    isLocked: Boolean(keepLocked),
+    floatingWindowCount: resolvedFloatingCount,
     lockReason: customLockReason || undefined,
     unlockCooldownUntil: undefined,
     isOnline: false,
@@ -817,7 +993,6 @@ export async function submitExamToSupabase(params: {
 
   const compactRow = buildCompactSubmitRow(completedSession, questions.length);
   const MAX_ATTEMPTS = 4;
-  const RETRY_DELAYS_MS = [1000, 2000, 4000];
   let lastRawError = '';
   let lastWasNetworkError = false;
 
@@ -831,10 +1006,13 @@ export async function submitExamToSupabase(params: {
     );
 
     try {
-      const { error } = await upsertCompactSubmitRow({
-        ...compactRow,
-        updated_at: new Date().toISOString(),
-      });
+      const { error } = await upsertCompactSubmitRow(
+        {
+          ...compactRow,
+          updated_at: new Date().toISOString(),
+        },
+        { useRetry: false }
+      );
 
       if (!error) {
         removePendingSubmission(completedSession.nis, completedSession.examId);
@@ -880,13 +1058,13 @@ export async function submitExamToSupabase(params: {
       }
     }
 
-    // Transient network error -> wait exponential backoff (1s, 2s, 4s) before next retry
+    // Transient network/rate-limit error -> jittered backoff `(attempt * 1500) + Math.random() * 1000` ms
     if (attempt < MAX_ATTEMPTS) {
-      const delay = RETRY_DELAYS_MS[attempt - 1] ?? 4000;
+      const delay = Math.round(attempt * 1500 + Math.random() * 1000);
       onRetryStatus?.(
         attempt + 1,
         MAX_ATTEMPTS,
-        `Sinyal terganggu, mencoba ulang dalam ${Math.round(delay / 1000)} detik... (Percobaan ${attempt + 1}/${MAX_ATTEMPTS})`
+        `Koneksi sibuk/terganggu, mencoba ulang dalam ${Math.max(1, Math.round(delay / 1000))} detik... (Percobaan ${attempt + 1}/${MAX_ATTEMPTS})`
       );
       await waitMs(delay);
     }
@@ -919,6 +1097,9 @@ export async function recordViolationToSupabase(params: {
   maxViolations?: number;
   timeRemainingSeconds?: number;
   totalQuestions?: number;
+  isFloatingWindow?: boolean;
+  floatingWindowCount?: number;
+  skipSessionUpsert?: boolean;
 }): Promise<SessionActionResult> {
   const {
     session,
@@ -927,9 +1108,20 @@ export async function recordViolationToSupabase(params: {
     maxViolations = 3,
     timeRemainingSeconds,
     totalQuestions = 0,
+    isFloatingWindow = false,
+    floatingWindowCount,
+    skipSessionUpsert = false,
   } = params;
   const nextCount = (session.violationsCount || 0) + 1;
-  const isNowLocked = nextCount >= maxViolations;
+  const nextFloatingCount =
+    typeof floatingWindowCount === 'number'
+      ? Math.max(0, Math.round(floatingWindowCount))
+      : isFloatingWindow
+        ? (session.floatingWindowCount || 0) + 1
+        : Math.max(0, Math.round(Number(session.floatingWindowCount) || 0));
+  const isFloatingAutoSubmit = isFloatingWindow && nextFloatingCount >= 3;
+  // For Floating Window strikes 1 & 2, keep session active with strict warning overlay; strike 3 triggers lock + Auto-Submit
+  const isNowLocked = isFloatingWindow ? isFloatingAutoSubmit : nextCount >= maxViolations;
   const wasAlreadyLocked = Boolean(session.isLocked || session.status === 'locked');
   const nextLockCount = isNowLocked
     ? wasAlreadyLocked
@@ -942,16 +1134,21 @@ export async function recordViolationToSupabase(params: {
     ...session,
     id: session.nis && session.examId ? buildDeterministicSessionId(session.nis, session.examId) : session.id,
     violationsCount: nextCount,
+    floatingWindowCount: nextFloatingCount,
     isLocked: isNowLocked,
     lockCount: nextLockCount,
     unlockCooldownUntil: isNowLocked ? undefined : session.unlockCooldownUntil,
-    status: isNowLocked ? 'locked' : 'in_progress',
-    lockReason: isNowLocked
-      ? `Pemblokiran ke-${nextLockCount}: Mencapai batas ${maxViolations}x pelanggaran (${details})`
-      : `Pelanggaran ${nextCount}/${maxViolations}: ${details}`,
+    status: isFloatingAutoSubmit ? 'completed' : isNowLocked ? 'locked' : 'in_progress',
+    lockReason: isFloatingAutoSubmit
+      ? FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON
+      : isNowLocked
+        ? `Pemblokiran ke-${nextLockCount}: Mencapai batas ${maxViolations}x pelanggaran (${details})`
+        : isFloatingWindow
+          ? `Peringatan Keras Floating Window (${nextFloatingCount}/3): ${details}`
+          : `Pelanggaran ${nextCount}/${maxViolations}: ${details}`,
     timeRemainingSeconds:
       typeof timeRemainingSeconds === 'number' ? timeRemainingSeconds : session.timeRemainingSeconds,
-    isOnline: true,
+    isOnline: !isFloatingAutoSubmit,
     lastHeartbeat: Date.now(),
     updatedAt: nowIso,
   };
@@ -959,7 +1156,14 @@ export async function recordViolationToSupabase(params: {
   if (isSupabaseConfigured && supabase) {
     try {
       const row = mapSessionToSupabaseRow(updatedSession, totalQuestions);
-      const { data, error } = await upsertSessionRow(row);
+      let data: unknown = null;
+      let error: { message?: string; details?: string | null; hint?: string | null; code?: string } | null = null;
+
+      if (!skipSessionUpsert) {
+        const res = await upsertSessionRow(row);
+        data = res.data;
+        error = res.error;
+      }
 
       const logRow: SupabaseViolationLogRow = {
         id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -972,12 +1176,21 @@ export async function recordViolationToSupabase(params: {
         exam_title: session.examTitle,
         violation_type: violationType,
         description: details,
-        violation_number: nextCount,
-        action_taken: isNowLocked ? `AUTO_LOCK_${nextCount}/${maxViolations}` : `WARNING_${nextCount}/${maxViolations}`,
+        violation_number: isFloatingWindow ? nextFloatingCount : nextCount,
+        action_taken: isFloatingAutoSubmit
+          ? 'AUTO_SUBMIT_FLOATING_WINDOW_3/3'
+          : isFloatingWindow
+            ? `FLOATING_WARNING_${nextFloatingCount}/3`
+            : isNowLocked
+              ? `AUTO_LOCK_${nextCount}/${maxViolations}`
+              : `WARNING_${nextCount}/${maxViolations}`,
         created_at: nowIso,
       };
 
-      const { error: logErr } = await supabase.from('cbt_violation_logs').insert(logRow);
+      const { error: logErr } = await withNetworkRetry(
+        async () => supabase!.from('cbt_violation_logs').insert(logRow),
+        4
+      );
       if (logErr) {
         console.warn('[Supabase] Violation log insert warning:', formatSupabaseError(logErr));
       }
@@ -989,7 +1202,9 @@ export async function recordViolationToSupabase(params: {
       }
 
       const confirmed = data ? mapSupabaseRowToSession(data as SupabaseExamSessionRow) : updatedSession;
-      syncSingleSession(confirmed).catch(() => false);
+      if (!skipSessionUpsert) {
+        syncSingleSession(confirmed).catch(() => false);
+      }
 
       if (logErr) {
         return {
@@ -1007,7 +1222,9 @@ export async function recordViolationToSupabase(params: {
     }
   }
 
-  await syncSingleSession(updatedSession).catch(() => false);
+  if (!skipSessionUpsert) {
+    await syncSingleSession(updatedSession).catch(() => false);
+  }
   return { success: true, session: updatedSession };
 }
 
@@ -1037,6 +1254,7 @@ export async function unlockStudentSessionInSupabase(
     unlockCooldownUntil,
     status: 'in_progress',
     violationsCount: resetViolations ? 0 : session.violationsCount,
+    floatingWindowCount: resetViolations ? 0 : (session.floatingWindowCount || 0),
     isOnline: true,
     lastHeartbeat: nowMs,
     adminActionAt: nowMs,
@@ -1049,20 +1267,39 @@ export async function unlockStudentSessionInSupabase(
 
     // Also update any legacy rows with matching (nis, exam_id) in case old ID existed
     if (session.nis && session.examId) {
-      await supabase
-        .from('cbt_exam_sessions')
-        .update({
-          is_locked: false,
-          lock_reason: null,
-          lock_count: cooldown.lockCount,
-          unlock_cooldown_until: unlockCooldownUntil,
-          status: 'in_progress',
-          violation_count: resetViolations ? 0 : session.violationsCount,
-          admin_action_at: nowMs,
-          updated_at: nowIso,
-        })
-        .eq('nis', session.nis)
-        .eq('exam_id', session.examId);
+      const legacyUpdatePayload: Record<string, unknown> = {
+        is_locked: false,
+        lock_reason: null,
+        lock_count: cooldown.lockCount,
+        unlock_cooldown_until: unlockCooldownUntil,
+        status: 'in_progress',
+        violation_count: resetViolations ? 0 : session.violationsCount,
+        floating_window_count: resetViolations ? 0 : (session.floatingWindowCount || 0),
+        admin_action_at: nowMs,
+        updated_at: nowIso,
+      };
+      const legacyRes = await withNetworkRetry(
+        async () =>
+          supabase!
+            .from('cbt_exam_sessions')
+            .update(legacyUpdatePayload)
+            .eq('nis', session.nis)
+            .eq('exam_id', session.examId),
+        4
+      );
+      if (isMissingFloatingColumnError(legacyRes.error)) {
+        const { floating_window_count: _ignored, ...fallbackLegacy } = legacyUpdatePayload;
+        void _ignored;
+        await withNetworkRetry(
+          async () =>
+            supabase!
+              .from('cbt_exam_sessions')
+              .update(fallbackLegacy)
+              .eq('nis', session.nis)
+              .eq('exam_id', session.examId),
+          4
+        );
+      }
     }
 
     await supabase
@@ -1507,7 +1744,44 @@ export async function recordCooldownEscapeToSupabase(params: {
 }
 
 /**
- * 4. SYNC PROGRESS / LOGIN / START / ANSWERS / HEARTBEAT TO SUPABASE
+ * 4A. ULTRA-LIGHTWEIGHT PERIODIC PROGRESS SYNC (60s + Random Jitter on Student Devices)
+ * Sends ONLY changed/essential progress columns without `.select()` echo and auto-retries on Load failed / 429 / 503.
+ */
+export async function syncLightweightStudentProgressToSupabase(
+  session: StudentExamSession,
+  totalQuestions = 0
+): Promise<SyncSessionResult> {
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      success: false,
+      skipped: true,
+      error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
+    };
+  }
+  try {
+    const compactRow = buildLightweightProgressRow(
+      {
+        ...session,
+        updatedAt: new Date().toISOString(),
+      },
+      totalQuestions
+    );
+    const { error } = await upsertCompactSubmitRow(compactRow, { useRetry: true });
+    if (error) {
+      const exactMessage = formatSupabaseError(error);
+      console.warn('[Supabase] Lightweight progress sync error:', exactMessage);
+      return { success: false, error: exactMessage };
+    }
+    return { success: true, session };
+  } catch (err) {
+    const exactMessage = err instanceof Error ? err.message : String(err);
+    console.warn('[Supabase] Lightweight progress network error:', exactMessage);
+    return { success: false, error: exactMessage };
+  }
+}
+
+/**
+ * 4B. FULL SESSION SYNC (Used ONLY at crucial moments: Start Exam, Login hydration, Admin action)
  */
 export async function syncSessionProgressWithDetails(
   session: StudentExamSession,
@@ -1553,8 +1827,18 @@ export async function syncSessionProgressToSupabase(
   return res.success || Boolean(res.skipped);
 }
 
+/**
+ * Chunked batch session upsert for Mass Reset / Recalculation:
+ * Processes 15 students per batch with a 500 ms pause between batches + automatic jittered retry
+ * so mass operations never overload Supabase Free Tier connection pool (`Load failed`).
+ */
 export async function syncMultipleSessionsWithDetails(
-  sessions: StudentExamSession[]
+  sessions: StudentExamSession[],
+  options?: {
+    batchSize?: number;
+    batchDelayMs?: number;
+    onBatchProgress?: (completed: number, total: number) => void;
+  }
 ): Promise<SyncSessionResult> {
   if (!isSupabaseConfigured || !supabase || sessions.length === 0) {
     return {
@@ -1564,20 +1848,68 @@ export async function syncMultipleSessionsWithDetails(
     };
   }
   try {
+    const client = supabase;
     const nowIso = new Date().toISOString();
-    const rows = sessions.map(s => mapSessionToSupabaseRow({ ...s, updatedAt: nowIso }));
-    let { error } = await supabase
-      .from('cbt_exam_sessions')
-      .upsert(rows, { onConflict: 'nis,exam_id' });
-    if (error && (error.code === '42P10' || error.message?.includes('ON CONFLICT'))) {
-      const retry = await supabase.from('cbt_exam_sessions').upsert(rows, { onConflict: 'id' });
-      error = retry.error;
+    const batchSize = Math.max(1, options?.batchSize ?? 15);
+    const batchDelayMs = Math.max(0, options?.batchDelayMs ?? 500);
+    const allRows: Partial<SupabaseExamSessionRow>[] = sessions.map(s =>
+      mapSessionToSupabaseRow({ ...s, updatedAt: nowIso })
+    );
+
+    let stripFloatingColumn = false;
+
+    for (let i = 0; i < allRows.length; i += batchSize) {
+      let chunkRows = allRows.slice(i, i + batchSize);
+      if (stripFloatingColumn) {
+        chunkRows = chunkRows.map(({ floating_window_count: _ignored, ...rest }) => {
+          void _ignored;
+          return rest;
+        });
+      }
+
+      const res = await withNetworkRetry(async () => {
+        let payload = chunkRows;
+        let upsertRes = await client
+          .from('cbt_exam_sessions')
+          .upsert(payload, { onConflict: 'nis,exam_id' });
+
+        if (isMissingFloatingColumnError(upsertRes.error)) {
+          stripFloatingColumn = true;
+          payload = payload.map(({ floating_window_count: _ignored, ...rest }) => {
+            void _ignored;
+            return rest;
+          });
+          upsertRes = await client
+            .from('cbt_exam_sessions')
+            .upsert(payload, { onConflict: 'nis,exam_id' });
+        }
+
+        if (
+          upsertRes.error &&
+          (upsertRes.error.code === '42P10' || upsertRes.error.message?.includes('ON CONFLICT'))
+        ) {
+          upsertRes = await client
+            .from('cbt_exam_sessions')
+            .upsert(payload, { onConflict: 'id' });
+        }
+
+        return upsertRes;
+      }, 4);
+
+      if (res.error) {
+        const exactMessage = formatSupabaseError(res.error);
+        console.warn('[Supabase] Batch sessions upsert error:', exactMessage);
+        return { success: false, error: exactMessage };
+      }
+
+      const completed = Math.min(allRows.length, i + chunkRows.length);
+      options?.onBatchProgress?.(completed, allRows.length);
+
+      if (i + batchSize < allRows.length && batchDelayMs > 0) {
+        await waitMs(batchDelayMs);
+      }
     }
-    if (error) {
-      const exactMessage = formatSupabaseError(error);
-      console.warn('[Supabase] Batch sessions upsert error:', exactMessage);
-      return { success: false, error: exactMessage };
-    }
+
     return { success: true };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -1615,13 +1947,18 @@ export async function fetchStudentSessionStatusFromSupabase(
   }
 
   try {
-    const { data, error } = await supabase
-      .from('cbt_exam_sessions')
-      .select('*')
-      .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
-      .eq('exam_id', cleanExamId)
-      .order('updated_at', { ascending: false })
-      .limit(1);
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_sessions')
+          .select('*')
+          .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
+          .eq('exam_id', cleanExamId)
+          .order('updated_at', { ascending: false })
+          .limit(1),
+      4
+    );
 
     if (error) {
       console.warn('[Supabase] fetchStudentSessionStatus failed:', error.message);
@@ -1638,12 +1975,16 @@ export async function fetchStudentSessionStatusFromSupabase(
     // Fallback query by deterministic composite ID (current `${nis}_${examId}` & legacy `sess-${nis}-${examId}`)
     const detId = buildDeterministicSessionId(cleanNis, cleanExamId);
     const legacyDetId = `sess-${cleanNis}-${cleanExamId}`;
-    const byId = await supabase
-      .from('cbt_exam_sessions')
-      .select('*')
-      .in('id', [detId, legacyDetId])
-      .order('updated_at', { ascending: false })
-      .limit(1);
+    const byId = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_sessions')
+          .select('*')
+          .in('id', [detId, legacyDetId])
+          .order('updated_at', { ascending: false })
+          .limit(1),
+      4
+    );
 
     if (byId.error) {
       return { found: false, session: null, error: byId.error.message };
@@ -1688,11 +2029,16 @@ export async function fetchAllStudentSessionsFromSupabase(
     };
   }
   try {
-    const { data, error } = await supabase
-      .from('cbt_exam_sessions')
-      .select('*')
-      .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
-      .order('updated_at', { ascending: false });
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_sessions')
+          .select('*')
+          .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
+          .order('updated_at', { ascending: false }),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -1717,10 +2063,15 @@ export async function fetchExamResultsWithStatusFromSupabase(): Promise<FetchExa
     };
   }
   try {
-    const { data, error } = await supabase
-      .from('cbt_exam_sessions')
-      .select('*')
-      .order('updated_at', { ascending: false });
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_sessions')
+          .select('*')
+          .order('updated_at', { ascending: false }),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -1752,11 +2103,16 @@ export async function fetchViolationLogsWithStatusFromSupabase(
     };
   }
   try {
-    const { data, error } = await supabase
-      .from('cbt_violation_logs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(limitCount);
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_violation_logs')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(limitCount),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -1865,6 +2221,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
         lockReason: undefined,
         lockCount: 0,
         logoutCount: 0,
+        floatingWindowCount: 0,
         unlockCooldownUntil: undefined,
         violationsCount: 0,
         answers: remote.answers || {},
@@ -1909,6 +2266,10 @@ export function mergeActiveStudentSessionWithRemote(params: {
   }
 
   const mergedLogoutCount = Math.max(remote.logoutCount || 0, local.logoutCount || 0);
+  const mergedFloatingCount = Math.max(
+    remote.floatingWindowCount || 0,
+    local.floatingWindowCount || 0
+  );
 
   // 3. Operator explicitly unlocked / cleared violations -> Supabase lock, violation & cooldown state wins
   if (unlockedOrReset) {
@@ -1918,6 +2279,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
       lockReason: remote.isLocked ? remote.lockReason : (remote.unlockCooldownUntil ? remote.lockReason : undefined),
       lockCount: Math.max(remote.lockCount || 0, local.lockCount || 0),
       logoutCount: mergedLogoutCount,
+      floatingWindowCount: remote.floatingWindowCount || 0,
       unlockCooldownUntil: remote.isLocked ? undefined : (remote.unlockCooldownUntil ?? undefined),
       violationsCount: remote.violationsCount || 0,
       status: remote.isLocked ? 'locked' : remote.status,
@@ -1961,6 +2323,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
         : undefined,
     lockCount: mergedLockCount,
     logoutCount: mergedLogoutCount,
+    floatingWindowCount: mergedFloatingCount,
     unlockCooldownUntil: mergedCooldownUntil,
     violationsCount: mergedViolations,
     answers: mergedAnswers,
@@ -1977,6 +2340,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
   const needsRemoteBackfill =
     countAnsweredQuestions(mergedAnswers) > countAnsweredQuestions(remote.answers) ||
     mergedViolations > (remote.violationsCount || 0) ||
+    mergedFloatingCount > (remote.floatingWindowCount || 0) ||
     mergedLockCount > (remote.lockCount || 0) ||
     mergedLogoutCount > (remote.logoutCount || 0) ||
     (mergedCooldownUntil || 0) > (remote.unlockCooldownUntil || 0) ||
@@ -2418,11 +2782,16 @@ export async function fetchExamSchedulesFromSupabase(): Promise<FetchExamSchedul
     };
   }
   try {
-    const { data, error } = await supabase
-      .from('cbt_exam_schedules')
-      .select('*')
-      .order('scheduled_date', { ascending: true })
-      .order('start_time', { ascending: true });
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_schedules')
+          .select('*')
+          .order('scheduled_date', { ascending: true })
+          .order('start_time', { ascending: true }),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2454,12 +2823,17 @@ export async function upsertExamScheduleToSupabase(
     };
   }
   try {
+    const client = supabase;
     const row = mapExamScheduleToSupabaseRow(exam);
-    const { data, error } = await supabase
-      .from('cbt_exam_schedules')
-      .upsert(row, { onConflict: 'id' })
-      .select()
-      .maybeSingle();
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_schedules')
+          .upsert(row, { onConflict: 'id' })
+          .select()
+          .maybeSingle(),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2491,10 +2865,15 @@ export async function upsertMultipleExamSchedulesToSupabase(
     };
   }
   try {
+    const client = supabase;
     const rows = exams.map(mapExamScheduleToSupabaseRow);
-    const { error } = await supabase
-      .from('cbt_exam_schedules')
-      .upsert(rows, { onConflict: 'id' });
+    const { error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_schedules')
+          .upsert(rows, { onConflict: 'id' }),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2520,10 +2899,15 @@ export async function deleteExamScheduleFromSupabase(
     };
   }
   try {
-    const { error } = await supabase
-      .from('cbt_exam_schedules')
-      .delete()
-      .eq('id', examId);
+    const client = supabase;
+    const { error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_exam_schedules')
+          .delete()
+          .eq('id', examId),
+      4
+    );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2714,10 +3098,15 @@ export async function fetchQuestionsFromSupabase(): Promise<{
   }
 
   try {
-    const { data, error } = await supabase
-      .from('cbt_questions')
-      .select('*')
-      .order('number', { ascending: true });
+    const client = supabase;
+    const { data, error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_questions')
+          .select('*')
+          .order('number', { ascending: true }),
+      4
+    );
 
     if (error) {
       if (isMissingQuestionsTableError(error)) {
@@ -2758,13 +3147,18 @@ export async function upsertMultipleQuestionsToSupabase(
   }
 
   try {
-    // Chunk upserts (max 20 rows per batch) so compressed base64 images never hit payload caps
-    const CHUNK_SIZE = 20;
+    const client = supabase;
+    // Chunk upserts (max 15 rows per batch with 300ms pause) so compressed base64 images never hit payload/connection caps
+    const CHUNK_SIZE = 15;
     for (let i = 0; i < questions.length; i += CHUNK_SIZE) {
       const batchRows = questions.slice(i, i + CHUNK_SIZE).map(mapQuestionToSupabaseRow);
-      const { error } = await supabase
-        .from('cbt_questions')
-        .upsert(batchRows, { onConflict: 'id' });
+      const { error } = await withNetworkRetry(
+        async () =>
+          client
+            .from('cbt_questions')
+            .upsert(batchRows, { onConflict: 'id' }),
+        4
+      );
 
       if (error) {
         if (isMissingQuestionsTableError(error)) {
@@ -2773,6 +3167,10 @@ export async function upsertMultipleQuestionsToSupabase(
         const exactMessage = formatSupabaseError(error);
         console.error('[Supabase] upsertMultipleQuestions failed:', exactMessage);
         return { success: false, error: exactMessage };
+      }
+
+      if (i + CHUNK_SIZE < questions.length) {
+        await waitMs(300);
       }
     }
     return { success: true };
@@ -2798,10 +3196,15 @@ export async function deleteQuestionsFromSupabase(
   }
 
   try {
-    const { error } = await supabase
-      .from('cbt_questions')
-      .delete()
-      .in('id', questionIds);
+    const client = supabase;
+    const { error } = await withNetworkRetry(
+      async () =>
+        client
+          .from('cbt_questions')
+          .delete()
+          .in('id', questionIds),
+      4
+    );
 
     if (error) {
       if (isMissingQuestionsTableError(error)) {

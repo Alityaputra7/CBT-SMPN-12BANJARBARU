@@ -48,13 +48,14 @@ import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseCli
 import {
   submitExamToSupabase,
   recordViolationToSupabase,
-  subscribeToStudentSessionLockRealtime,
   fetchStudentSessionStatusFromSupabase,
   FetchStudentSessionStatusResult,
   syncSessionProgressWithDetails,
+  syncLightweightStudentProgressToSupabase,
   mergeActiveStudentSessionWithRemote,
   mergeExamAnswers,
   FRIENDLY_OFFLINE_SUBMIT_MESSAGE,
+  FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON,
   getPendingSubmissionForExam,
   flushPendingSubmissionsToSupabase,
   calculateUnlockCooldown,
@@ -263,6 +264,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     reason: string;
     isSplitScreen: boolean;
     isFullscreenExit?: boolean;
+    isFloatingWindow?: boolean;
+    floatingWindowCount?: number;
     focusReturned: boolean;
   } | null>(null);
   const [cooldownUntil, setCooldownUntil] = useState<number | null>(() => {
@@ -320,6 +323,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const lastViolationAtRef = useRef<number>(0);
   const lastCooldownEscapeAtRef = useRef<number>(0);
   const autoSubmitLogoutTriggeredRef = useRef<string | null>(null);
+  const autoSubmitFloatingTriggeredRef = useRef<string | null>(null);
   const focusLostStartedAtRef = useRef<number | null>(null);
   const lastSustainedPenaltyAtRef = useRef<number>(0);
   const isSplitScreenActiveRef = useRef<boolean>(false);
@@ -622,6 +626,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       current_question_index: targetSession.currentQuestionIndex ?? currentQuestionIndexRef.current,
       time_remaining_seconds: targetSession.timeRemainingSeconds ?? timeRemainingRef.current,
       violations_count: targetSession.violationsCount ?? 0,
+      floating_window_count: Math.max(0, targetSession.floatingWindowCount ?? 0),
       is_locked: Boolean(targetSession.isLocked || targetSession.status === 'locked'),
       lock_count: Math.max(0, targetSession.lockCount ?? 0),
       logout_count: Math.max(0, targetSession.logoutCount ?? 0),
@@ -761,14 +766,22 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }
   }, [cooldownUntil, nowTime]);
 
-  // Safeguard: If session has logoutCount >= 3 and is somehow not completed yet, trigger immediate Auto-Submit
+  // Safeguard: If session has logoutCount >= 3 or floatingWindowCount >= 3 and is somehow not completed yet, trigger immediate Auto-Submit
   useEffect(() => {
-    if (
-      isSessionCompleted(session.status) ||
-      session.isLocked ||
-      session.status === 'locked' ||
-      isSubmitting
-    ) {
+    if (isSessionCompleted(session.status) || isSubmitting) {
+      return;
+    }
+    if ((session.floatingWindowCount || 0) >= 3) {
+      const triggerKey = `${student.nis}_${exam.id}_fw_${session.floatingWindowCount}`;
+      if (autoSubmitFloatingTriggeredRef.current === triggerKey) return;
+      autoSubmitFloatingTriggeredRef.current = triggerKey;
+      void submitExam('completed', FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON, {
+        keepLocked: true,
+        floatingWindowCount: session.floatingWindowCount,
+      });
+      return;
+    }
+    if (session.isLocked || session.status === 'locked') {
       return;
     }
     if ((session.logoutCount || 0) >= 3) {
@@ -780,7 +793,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         'Auto-Submit: Mencapai batas 3x keluar akun (logout) saat ujian berlangsung'
       );
     }
-  }, [session.status, session.isLocked, session.logoutCount, student.nis, exam.id, isSubmitting]);
+  }, [
+    session.status,
+    session.isLocked,
+    session.logoutCount,
+    session.floatingWindowCount,
+    student.nis,
+    exam.id,
+    isSubmitting,
+  ]);
 
   // Hardened Cooldown Anti-Cheat Watchdog (ALL sensors fully active during 1m / 3m / 5m / 7m Cooldown):
   // - Monitors window.blur, !document.hasFocus() (1s interval), Floating Window / Pop-up View, Split Screen / resize, AND tab switch (visibilitychange)
@@ -1267,6 +1288,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           lockReason: undefined,
           lockCount: 0,
           logoutCount: 0,
+          floatingWindowCount: 0,
           unlockCooldownUntil: undefined,
           violationsCount: 0,
           answers: {},
@@ -1331,6 +1353,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           lockReason: undefined,
           lockCount: 0,
           logoutCount: 0,
+          floatingWindowCount: 0,
           unlockCooldownUntil: undefined,
           violationsCount: 0,
           answers: {},
@@ -1558,9 +1581,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       setViolationAlert(null);
       setUnlockCheckNotice(null);
 
-      // If refresh merged newer local answers / tighter timer / online status, sync back to Supabase
+      // If refresh merged newer local answers / tighter timer / online status, backfill via lightweight delta sync
       if (isSupabaseConfigured && (needsRemoteBackfill || startedNow)) {
-        void syncSessionProgressWithDetails(
+        void syncLightweightStudentProgressToSupabase(
           { ...hydratedSession, isOnline: true, lastHeartbeat: Date.now() },
           questions.length
         );
@@ -1574,7 +1597,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       setHasStarted(true);
       setViolationAlert(null);
       if (isSupabaseConfigured && needsRemoteBackfill) {
-        void syncSessionProgressWithDetails(hydratedSession, questions.length);
+        void syncLightweightStudentProgressToSupabase(hydratedSession, questions.length);
       }
       return {
         unlocked: false,
@@ -1585,7 +1608,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return { unlocked: false };
   };
 
-  // 1. Sync authoritative session snapshot from Supabase whenever exam opens/switches (Supabase overrides localStorage)
+  // 1. Sync authoritative session snapshot from Supabase ONCE whenever exam opens/switches (local-first thereafter)
   useEffect(() => {
     if (!isSupabaseConfigured || !student.nis || !exam.id) return;
     let cancelled = false;
@@ -1598,53 +1621,55 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
   }, [student.nis, exam.id]);
 
-  // 2. Real-time WebSocket listener + periodic 3-second polling directly against Supabase when active or locked
+  // 2. NO Supabase Realtime WebSocket channels on student devices (saves ~90% concurrent connections).
+  // ONLY while the student's screen is actively LOCKED waiting for Operator unlock, run a gentle
+  // jittered status check (6-9s) in addition to the manual "Cek Status Kunci" button.
   useEffect(() => {
-    if (!hasStarted && !session.isLocked && session.status !== 'locked') return;
+    if (!session.isLocked && session.status !== 'locked') return;
 
-    const unsubscribeRealtime = subscribeToStudentSessionLockRealtime(
-      session.id,
-      student.nis,
-      exam.id,
-      remoteSession => {
-        applyAuthoritativeRemoteState({ found: true, session: remoteSession }, 'realtime');
-      }
-    );
+    let cancelled = false;
+    let unlockTimer: ReturnType<typeof setTimeout> | null = null;
 
-    let unlockChecker: ReturnType<typeof setInterval> | null = null;
-    if (session.isLocked || session.status === 'locked') {
-      const checkLockFromDb = async () => {
-        try {
-          if (isSupabaseConfigured) {
-            const res = await fetchStudentSessionStatusFromSupabase(student.nis, exam.id);
+    const checkLockFromDb = async () => {
+      if (cancelled) return;
+      try {
+        if (isSupabaseConfigured) {
+          const res = await fetchStudentSessionStatusFromSupabase(student.nis, exam.id);
+          if (!cancelled) {
             applyAuthoritativeRemoteState(res, 'poll');
-            return;
           }
-          const fullData = await fetchServerData();
-          if (fullData?.data?.sessions) {
-            const remoteSession = fullData.data.sessions.find(
-              s => s.id === session.id || (s.nis === student.nis && s.examId === exam.id)
-            );
-            if (remoteSession && !remoteSession.isLocked && remoteSession.status !== 'locked') {
-              applyAuthoritativeRemoteState({ found: true, session: remoteSession }, 'poll');
-            }
-          }
-        } catch (err) {
-          console.warn('Unlock poll check failed:', err);
+          return;
         }
-      };
+        const fullData = await fetchServerData();
+        if (!cancelled && fullData?.data?.sessions) {
+          const remoteSession = fullData.data.sessions.find(
+            s => s.id === session.id || (s.nis === student.nis && s.examId === exam.id)
+          );
+          if (remoteSession && !remoteSession.isLocked && remoteSession.status !== 'locked') {
+            applyAuthoritativeRemoteState({ found: true, session: remoteSession }, 'poll');
+          }
+        }
+      } catch (err) {
+        console.warn('Unlock poll check failed:', err);
+      }
+    };
 
-      void checkLockFromDb();
-      unlockChecker = setInterval(() => {
-        void checkLockFromDb();
-      }, 3000);
-    }
+    const scheduleNextCheck = () => {
+      if (cancelled) return;
+      const jitterMs = 6000 + Math.floor(Math.random() * 3000);
+      unlockTimer = setTimeout(async () => {
+        await checkLockFromDb();
+        scheduleNextCheck();
+      }, jitterMs);
+    };
+
+    scheduleNextCheck();
 
     return () => {
-      unsubscribeRealtime();
-      if (unlockChecker) clearInterval(unlockChecker);
+      cancelled = true;
+      if (unlockTimer) clearTimeout(unlockTimer);
     };
-  }, [hasStarted, session.isLocked, session.status, session.id, student.nis, exam.id, exam.durationMinutes]);
+  }, [session.isLocked, session.status, session.id, student.nis, exam.id, exam.durationMinutes]);
 
   // Build the latest authoritative local session snapshot from `localAnswersRef.current`
   const buildLocalSessionSnapshot = (overrides?: Partial<StudentExamSession>): StudentExamSession => {
@@ -1671,8 +1696,14 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
   };
 
-  // Helper to update session state and sync directly to Supabase (with total question count & visible error reporting)
-  const updateSessionWithSync = (updated: StudentExamSession, mirrorToSupabase = true) => {
+  // Helper to update local React state & localStorage immediately (0ms).
+  // Network mirror (`mirrorToSupabase`) is disabled for routine clicks and reserved strictly for
+  // batched 60s+jitter progress sync or explicit crucial events (Start, Violation, Submit).
+  const updateSessionWithSync = (
+    updated: StudentExamSession,
+    mirrorToSupabase = false,
+    options?: { lightweight?: boolean; silentError?: boolean }
+  ) => {
     const stamped: StudentExamSession = {
       ...updated,
       answers: updated.answers ?? localAnswersRef.current,
@@ -1683,9 +1714,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     onUpdateSession(stamped, { skipSupabaseMirror: true });
     if (mirrorToSupabase && isSupabaseConfigured) {
       setSaveStatus('saving');
-      void syncSessionProgressWithDetails(stamped, questions.length).then(res => {
+      const syncPromise = options?.lightweight
+        ? syncLightweightStudentProgressToSupabase(stamped, questions.length)
+        : syncSessionProgressWithDetails(stamped, questions.length);
+
+      void syncPromise.then(res => {
         if (!res.success && !res.skipped && res.error) {
-          reportSyncError(`Gagal menyimpan progres/jawaban ke Supabase: ${res.error}`);
+          if (!options?.silentError) {
+            reportSyncError(`Gagal menyimpan progres/jawaban ke Supabase: ${res.error}`);
+          } else {
+            console.warn('[CBT Batched Sync] Ditunda ke siklus berikutnya (jawaban aman di lokal):', res.error);
+          }
         } else if (res.success) {
           clearSyncError();
         }
@@ -1696,22 +1735,22 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }
   };
 
-  // Immediately flush any pending essay/short-answer edits from localAnswersRef to localStorage & Supabase
-  const flushPendingAnswersToSupabase = (overrides?: Partial<StudentExamSession>) => {
+  // Save latest answers & navigation snapshot strictly to localStorage & local state (0ms, ZERO Supabase requests)
+  const persistLocalProgressSnapshot = (overrides?: Partial<StudentExamSession>) => {
     clearTextDebounceTimer();
     hasPendingTextSyncRef.current = false;
     const snapshot = buildLocalSessionSnapshot(overrides);
-    updateSessionWithSync(snapshot, true);
+    updateSessionWithSync(snapshot, false);
     return snapshot;
   };
 
-  // Navigate to a question index: immediately flush any unsaved essay edits to localStorage & Supabase first
+  // Navigate to a question index: instant local-first save (ZERO Supabase write on Next/Prev/Number click)
   const goToQuestion = (nextIndex: number) => {
     const clamped = Math.max(0, Math.min(Math.max(0, questions.length - 1), nextIndex));
     currentQuestionIndexRef.current = clamped;
     setCurrentQuestionIndex(clamped);
     if (hasStarted && sessionRef.current.status === 'in_progress' && !sessionRef.current.isLocked) {
-      flushPendingAnswersToSupabase({
+      persistLocalProgressSnapshot({
         currentQuestionIndex: clamped,
         timeRemainingSeconds: timeRemainingRef.current,
         isOnline: true,
@@ -1878,24 +1917,41 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return () => clearInterval(timer);
   }, [hasStarted, session.status, session.isLocked, isInCooldown]);
 
-  // Real-Time Periodic Heartbeat to Operator Dashboard (every 10 seconds, skips if essay debounce is actively pending)
+  // Batched Auto-Save + Random Jitter (60 seconds + 0..10 seconds random jitter per device):
+  // Prevents hundreds of phones from hitting Supabase simultaneously (`Load failed`) while
+  // keeping Operator Dashboard updated via lightweight delta payloads (answers_json, current_question_index, time_remaining_seconds).
   useEffect(() => {
     if (!hasStarted || session.status !== 'in_progress' || session.isLocked) return;
 
-    const heartbeatTimer = setInterval(() => {
-      const latest = sessionRef.current;
-      if (latest.isLocked || latest.status !== 'in_progress') return;
-      // Avoid racing with an active essay typing debounce timer
-      if (textDebounceTimerRef.current !== null) return;
-      const activeSession = buildLocalSessionSnapshot({
-        timeRemainingSeconds: timeRemainingRef.current,
-        isOnline: true,
-        lastHeartbeat: Date.now()
-      });
-      updateSessionWithSync(activeSession);
-    }, 10000);
+    let cancelled = false;
+    let batchedSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-    return () => clearInterval(heartbeatTimer);
+    const scheduleNextBatchedSync = () => {
+      if (cancelled) return;
+      const delayMs = 60_000 + Math.floor(Math.random() * 10_000);
+      batchedSyncTimer = setTimeout(() => {
+        if (cancelled) return;
+        const latest = sessionRef.current;
+        if (latest.isLocked || latest.status !== 'in_progress' || isSubmittingRef.current) {
+          scheduleNextBatchedSync();
+          return;
+        }
+        const activeSession = buildLocalSessionSnapshot({
+          timeRemainingSeconds: timeRemainingRef.current,
+          isOnline: true,
+          lastHeartbeat: Date.now()
+        });
+        updateSessionWithSync(activeSession, true, { lightweight: true, silentError: true });
+        scheduleNextBatchedSync();
+      }, delayMs);
+    };
+
+    scheduleNextBatchedSync();
+
+    return () => {
+      cancelled = true;
+      if (batchedSyncTimer) clearTimeout(batchedSyncTimer);
+    };
   }, [hasStarted, session.status, session.isLocked]);
 
   // Anti-Cheat Event Listeners (3x tolerance: 1/3 warning, 2/3 final warning, 3/3 auto-lock)
@@ -1926,23 +1982,99 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const checkIsSplitScreenViewport = (): boolean => detectSplitScreenViewport(baseline);
 
-    const handleViolation = (type: ViolationType, details: string, bypassCooldown = false) => {
+    const handleViolation = (
+      type: ViolationType,
+      details: string,
+      bypassCooldown = false,
+      options?: { isFloatingWindow?: boolean; isSplitScreen?: boolean }
+    ) => {
       if (isPageUnloadingRef.current) return;
       const latestSession = sessionRef.current;
-      if (latestSession.isLocked || latestSession.status !== 'in_progress') return;
+      if (
+        isSessionCompleted(latestSession.status) ||
+        latestSession.isLocked ||
+        latestSession.status !== 'in_progress'
+      ) {
+        return;
+      }
 
       // Cooldown 2.5 seconds so a single action (blur + visibilitychange + resize) never double-counts
       const now = Date.now();
       if (!bypassCooldown && now - lastViolationAtRef.current < VIOLATION_COOLDOWN_MS) return;
       lastViolationAtRef.current = now;
 
+      const isFloatingViolation = Boolean(options?.isFloatingWindow || type === 'blur_loss');
+      const isSplitScreenViolation = Boolean(options?.isSplitScreen);
       const newCount = (latestSession.violationsCount || 0) + 1;
-      const isNowLocked = newCount >= maxViolations;
+      const currentFloatingCount = Math.max(0, latestSession.floatingWindowCount || 0);
+      const newFloatingCount = isFloatingViolation ? currentFloatingCount + 1 : currentFloatingCount;
+      const isFloatingAutoSubmit = isFloatingViolation && newFloatingCount >= 3;
+
+      // Floating Window strict tiered penalty:
+      // - 1st & 2nd strike: full-screen red warning overlay (session stays active with "Aktifkan Layar Penuh & Lanjutkan")
+      // - 3rd strike (>= 3): immediate lock (`is_locked = true`) + automatic `submitExam` (`status = 'completed'`)
+      const isNowLocked = isFloatingViolation ? isFloatingAutoSubmit : newCount >= maxViolations;
       const nextLockCount = isNowLocked
         ? (latestSession.lockCount || 0) + 1
         : Math.max(0, latestSession.lockCount || 0);
 
       onRecordViolation(type, details);
+
+      const latestWithAnswers: StudentExamSession = {
+        ...latestSession,
+        answers: localAnswersRef.current,
+      };
+
+      // TIER 3 FLOATING WINDOW / SPLIT SCREEN (floating_window_count >= 3):
+      // Lock account (`is_locked = true`) + Immediate Auto-Submit with latest saved answers!
+      if (isFloatingAutoSubmit) {
+        clearTextDebounceTimer();
+        hasPendingTextSyncRef.current = false;
+        setFocusLostWarning(null);
+        setViolationAlert(null);
+        setCooldownUntil(null);
+
+        const triggerKey = `${student.nis}_${exam.id}_fw_${newFloatingCount}`;
+        autoSubmitFloatingTriggeredRef.current = triggerKey;
+
+        const lockedAutoSubmitSnapshot: StudentExamSession = {
+          ...latestWithAnswers,
+          violationsCount: newCount,
+          floatingWindowCount: newFloatingCount,
+          isLocked: true,
+          lockCount: nextLockCount,
+          lockReason: FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON,
+          unlockCooldownUntil: undefined,
+          currentQuestionIndex: currentQuestionIndexRef.current,
+          timeRemainingSeconds: timeRemainingRef.current,
+          lastHeartbeat: Date.now(),
+          updatedAt: new Date().toISOString(),
+        };
+
+        // Keep ref updated immediately so submitExam includes exact floatingWindowCount = 3 & lockReason
+        sessionRef.current = lockedAutoSubmitSnapshot;
+        persistExamSnapshotLocally(lockedAutoSubmitSnapshot, true);
+
+        // Record audit row in `cbt_violation_logs` without racing the authoritative `submitExam` upsert
+        void recordViolationToSupabase({
+          session: latestWithAnswers,
+          violationType: type,
+          details: `${details} (Percobaan ke-${newFloatingCount}/3 — Auto-Submit)`,
+          maxViolations,
+          timeRemainingSeconds: timeRemainingRef.current,
+          totalQuestions: questions.length,
+          isFloatingWindow: true,
+          floatingWindowCount: newFloatingCount,
+          skipSessionUpsert: true,
+        });
+
+        // Immediately execute Auto-Submit (calculates partial-credit scores, sets status='completed' & is_locked=true, pushes to Supabase)
+        void submitExam('completed', FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON, {
+          keepLocked: true,
+          floatingWindowCount: newFloatingCount,
+        });
+        return;
+      }
 
       if (isNowLocked) {
         clearTextDebounceTimer();
@@ -1951,21 +2083,19 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         setCooldownUntil(null);
       }
 
-      const latestWithAnswers: StudentExamSession = {
-        ...latestSession,
-        answers: localAnswersRef.current,
-      };
-
       const updatedSession: StudentExamSession = {
         ...latestWithAnswers,
         violationsCount: newCount,
+        floatingWindowCount: newFloatingCount,
         isLocked: isNowLocked,
         lockCount: nextLockCount,
         unlockCooldownUntil: isNowLocked ? undefined : latestWithAnswers.unlockCooldownUntil,
         status: isNowLocked ? 'locked' : 'in_progress',
         lockReason: isNowLocked
           ? `Pemblokiran ke-${nextLockCount}: Mencapai batas ${maxViolations}x pelanggaran (${details})`
-          : undefined,
+          : isFloatingViolation
+            ? `Peringatan Keras Floating Window (${newFloatingCount}/3): ${details}`
+            : undefined,
         currentQuestionIndex: currentQuestionIndexRef.current,
         timeRemainingSeconds: timeRemainingRef.current,
         lastHeartbeat: Date.now(),
@@ -1978,10 +2108,14 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       void recordViolationToSupabase({
         session: latestWithAnswers,
         violationType: type,
-        details,
+        details: isFloatingViolation
+          ? `${details} (Floating Window ${newFloatingCount}/3)`
+          : details,
         maxViolations,
         timeRemainingSeconds: timeRemainingRef.current,
-        totalQuestions: questions.length
+        totalQuestions: questions.length,
+        isFloatingWindow: isFloatingViolation,
+        floatingWindowCount: newFloatingCount,
       }).then(res => {
         if (!res.success && res.error) {
           reportSyncError(`Gagal mencatat pelanggaran ke Supabase: ${res.error}`);
@@ -1990,7 +2124,20 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         }
       });
 
-      if (isNowLocked) {
+      if (isFloatingViolation) {
+        // TIER 1 & 2 FLOATING WINDOW (floating_window_count === 1 or 2):
+        // Show full-screen red warning overlay with exact count (1/3 or 2/3) & Fullscreen restore button
+        setViolationAlert(null);
+        setFocusLostWarning({
+          active: true,
+          reason: details,
+          isSplitScreen: isSplitScreenViolation,
+          isFullscreenExit: false,
+          isFloatingWindow: true,
+          floatingWindowCount: newFloatingCount,
+          focusReturned: document.hasFocus(),
+        });
+      } else if (isNowLocked) {
         setViolationAlert(null);
       } else if (newCount === 1) {
         setViolationAlert({
@@ -2019,24 +2166,42 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     ) => {
       if (isPageUnloadingRef.current) return;
       const latestSession = sessionRef.current;
-      if (latestSession.isLocked || latestSession.status !== 'in_progress') return;
+      if (
+        isSessionCompleted(latestSession.status) ||
+        latestSession.isLocked ||
+        latestSession.status !== 'in_progress'
+      ) {
+        return;
+      }
 
+      const isFloatingViolation = type === 'blur_loss';
       const now = Date.now();
       if (focusLostStartedAtRef.current === null && !isFullscreenExit) {
         focusLostStartedAtRef.current = now;
         lastSustainedPenaltyAtRef.current = now;
       }
 
-      // Immediately blackout/hide exam questions so student cannot read questions behind a floating window or after exiting fullscreen
-      setFocusLostWarning({
-        active: true,
-        reason,
-        isSplitScreen,
-        isFullscreenExit,
-        focusReturned: document.hasFocus(),
-      });
+      const previewFloatingCount = isFloatingViolation
+        ? Math.min(3, (latestSession.floatingWindowCount || 0) + 1)
+        : latestSession.floatingWindowCount || 0;
 
-      handleViolation(type, reason);
+      // Immediately blackout/hide exam questions so student cannot read questions behind a floating window or after exiting fullscreen
+      if (!isFloatingViolation || previewFloatingCount < 3) {
+        setFocusLostWarning({
+          active: true,
+          reason,
+          isSplitScreen,
+          isFullscreenExit,
+          isFloatingWindow: isFloatingViolation,
+          floatingWindowCount: previewFloatingCount,
+          focusReturned: document.hasFocus(),
+        });
+      }
+
+      handleViolation(type, reason, false, {
+        isFloatingWindow: isFloatingViolation,
+        isSplitScreen,
+      });
     };
 
     let blurVerifyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2319,31 +2484,39 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           ? 'Membuka jendela mengambang (Floating Window) / Split Screen / Ukuran layar menyusut drastis'
           : FLOATING_WINDOW_REASON;
 
-        // Immediately ensure question-hiding overlay is active
-        setFocusLostWarning(prev =>
-          prev?.active && prev.isSplitScreen === isSplitNow && prev.focusReturned === hasDocFocus
-            ? prev
-            : {
-                active: true,
-                reason,
-                isSplitScreen: isSplitNow,
-                isFullscreenExit: false,
-                focusReturned: hasDocFocus,
-              }
-        );
+        const currentFloating = Math.max(0, sessionRef.current.floatingWindowCount || 0);
 
         if (focusLostStartedAtRef.current === null) {
           // Newly confirmed focus loss (after 1.5s grace for blur, or immediate for Split Screen)
           focusLostStartedAtRef.current = now;
           lastSustainedPenaltyAtRef.current = now;
-          handleViolation('blur_loss', reason);
+          handleViolation('blur_loss', reason, false, {
+            isFloatingWindow: true,
+            isSplitScreen: isSplitNow,
+          });
         } else if (now - lastSustainedPenaltyAtRef.current >= SUSTAINED_FLOATING_PENALTY_MS) {
-          // Student kept Floating Window / Split Screen open for > 5 seconds -> escalate violation until 3/3 lock
+          // Student kept Floating Window / Split Screen open for > 5 seconds -> escalate Floating Window count until 3/3 Auto-Submit
           lastSustainedPenaltyAtRef.current = now;
           handleViolation(
             'blur_loss',
             `${FLOATING_WINDOW_REASON} (dibiarkan terbuka >5 detik)`,
-            true
+            true,
+            { isFloatingWindow: true, isSplitScreen: isSplitNow }
+          );
+        } else if (currentFloating < 3) {
+          // Keep full-screen red warning overlay active while Floating Window / Split Screen remains open
+          setFocusLostWarning(prev =>
+            prev?.active && prev.isSplitScreen === isSplitNow && prev.focusReturned === hasDocFocus
+              ? prev
+              : {
+                  active: true,
+                  reason,
+                  isSplitScreen: isSplitNow,
+                  isFullscreenExit: false,
+                  isFloatingWindow: true,
+                  floatingWindowCount: Math.max(1, currentFloating),
+                  focusReturned: hasDocFocus,
+                }
           );
         }
       } else if (hasDocFocus && !isSplitNow && focusLostStartedAtRef.current !== null) {
@@ -2407,11 +2580,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   }, [hasStarted, session.status, session.isLocked, isInCooldown, schoolSetting.maxViolations]);
 
   // Discrete answer handler (PG, PG Kompleks, Benar/Salah, Mencocokkan, Ragu-ragu):
-  // Updates pure local state + localStorage + Supabase immediately
+  // Instant 0ms local state + localStorage persistence (NO per-click Supabase write; synced automatically every 60s+jitter or on Submit)
   const applyAnswersUpdate = (updatedAnswers: StudentExamSession['answers']) => {
     localAnswersRef.current = updatedAnswers;
     setLocalAnswers(updatedAnswers);
-    flushPendingAnswersToSupabase({ answers: updatedAnswers });
+    persistLocalProgressSnapshot({ answers: updatedAnswers });
     triggerSaveIndicator();
   };
 
@@ -2453,8 +2626,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   };
 
   // Essay (`uraian`) & Short Answer (`isian`) handler:
-  // 1. Instant pure local state update + synchronous localStorage write (0ms lag, immune to network race conditions)
-  // 2. Debounced Supabase upsert (1.8 seconds after student stops typing) — never fires per keystroke
+  // 100% instant local state + synchronous localStorage write (0ms lag, ZERO Supabase requests while typing;
+  // synced automatically in batched 60s+jitter intervals and immediately on Submit).
   const handleTextAnswerChange = (questionId: string, text: string) => {
     const latest = sessionRef.current;
     if (latest.isLocked || latest.status === 'locked') return;
@@ -2473,7 +2646,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     localAnswersRef.current = updatedAnswers;
     setLocalAnswers(updatedAnswers);
 
-    // Synchronously snapshot to localStorage so sudden refresh never loses a single character
+    // Synchronously snapshot to localStorage so sudden refresh or offline drop never loses a single character
     const localSnapshot = buildLocalSessionSnapshot({ answers: updatedAnswers });
     sessionRef.current = localSnapshot;
     persistExamSnapshotLocally(localSnapshot, true);
@@ -2488,15 +2661,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         hasPendingTextSyncRef.current = false;
         return;
       }
-      flushPendingAnswersToSupabase();
-    }, 1800);
+      persistLocalProgressSnapshot({ answers: localAnswersRef.current });
+      setSaveStatus('saved');
+    }, 600);
   };
 
-  // Flush essay/short-answer immediately when the student leaves the input box (`onBlur`)
+  // Commit essay/short-answer locally when the student leaves the input box (`onBlur`) — no network burst
   const handleTextAnswerBlur = () => {
     if (hasPendingTextSyncRef.current || textDebounceTimerRef.current !== null) {
       if (!isSessionCompleted(sessionRef.current.status) && !sessionRef.current.isLocked) {
-        flushPendingAnswersToSupabase();
+        persistLocalProgressSnapshot({ answers: localAnswersRef.current });
+        setSaveStatus('saved');
       }
     }
   };
@@ -2612,9 +2787,10 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   // and falls back safely to `cbt_pending_submissions` offline queue if connection is down
   const submitExam = async (
     forcedStatus: 'completed' | 'force_submitted' = 'completed',
-    customLockReason?: string
+    customLockReason?: string,
+    options?: { keepLocked?: boolean; floatingWindowCount?: number }
   ): Promise<boolean> => {
-    if (isSubmitting) return false;
+    if (isSubmittingRef.current) return false;
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
@@ -2624,7 +2800,14 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       // Cancel any pending essay debounce and guarantee the very latest localAnswers are persisted & submitted
       clearTextDebounceTimer();
       hasPendingTextSyncRef.current = false;
-      const latestSnapshot = buildLocalSessionSnapshot({ answers: localAnswersRef.current });
+      const latestSnapshot = buildLocalSessionSnapshot({
+        answers: localAnswersRef.current,
+        ...(typeof options?.floatingWindowCount === 'number'
+          ? { floatingWindowCount: options.floatingWindowCount }
+          : {}),
+        ...(options?.keepLocked ? { isLocked: true } : {}),
+        ...(customLockReason ? { lockReason: customLockReason } : {}),
+      });
       sessionRef.current = latestSnapshot;
       flushSingleSessionToLocalStorage(latestSnapshot);
 
@@ -2634,12 +2817,31 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         exam,
         forcedStatus,
         customLockReason,
+        keepLocked: Boolean(options?.keepLocked),
+        floatingWindowCount: options?.floatingWindowCount,
         onRetryStatus: (_attempt, _max, statusMsg) => {
           setSubmitRetryStatus(statusMsg);
         },
       });
 
       if (!result.success) {
+        // For mandatory locked Auto-Submit (3x Floating Window), transition immediately to the final termination screen
+        // even when offline (while background offline queue automatically retries sending to Supabase)
+        if (options?.keepLocked && (result.queuedOffline || result.isNetworkError)) {
+          setIsQueuedOffline(true);
+          setSubmitError(result.error || FRIENDLY_OFFLINE_SUBMIT_MESSAGE);
+          isIntentionalFullscreenExitRef.current = true;
+          setIsFallbackFullscreen(false);
+          clearActiveExamFromPersistedStudentSession();
+          sessionRef.current = result.session;
+          setJustCompletedExamId(exam.id);
+          onUpdateSession(result.session, { skipSupabaseMirror: true });
+          setShowSubmitConfirm(false);
+          setFocusLostWarning(null);
+          setViolationAlert(null);
+          void exitFullscreenSafely();
+          return false;
+        }
         if (result.queuedOffline || result.isNetworkError) {
           setIsQueuedOffline(true);
           setSubmitError(result.error || FRIENDLY_OFFLINE_SUBMIT_MESSAGE);
@@ -2663,6 +2865,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       setJustCompletedExamId(exam.id);
       onUpdateSession(result.session, { skipSupabaseMirror: true });
       setShowSubmitConfirm(false);
+      setFocusLostWarning(null);
+      setViolationAlert(null);
       setSaveStatus('saved');
       void exitFullscreenSafely();
       return true;
@@ -2730,9 +2934,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   };
 
   const openSubmitConfirm = () => {
-    // Flush any pending debounced essay/short-answer input immediately before opening confirmation modal
+    // Commit any pending debounced essay/short-answer input locally before opening confirmation modal
     if (hasPendingTextSyncRef.current || textDebounceTimerRef.current !== null) {
-      flushPendingAnswersToSupabase();
+      persistLocalProgressSnapshot();
     }
     setSubmitError(null);
     setShowSubmitConfirm(true);
@@ -2823,7 +3027,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                   const exCheck = validateExamSchedule(ex, nowTime);
                   const exSession = getSessionForExam(ex.id);
                   const exIsDone = exSession ? isSessionCompleted(exSession.status) : false;
-                  const exIsLocked = exSession ? Boolean(exSession.isLocked || exSession.status === 'locked') : false;
+                  const exIsFloatingAutoSubmit =
+                    exIsDone &&
+                    ((exSession?.floatingWindowCount || 0) >= 3 ||
+                      Boolean(exSession?.lockReason?.toLowerCase().includes('floating window')));
+                  const exIsLocked =
+                    !exIsDone && Boolean(exSession?.isLocked || exSession?.status === 'locked');
                   const exInProgress = exSession?.status === 'in_progress' && !exIsLocked;
                   const exCooldownSec =
                     exInProgress &&
@@ -2835,29 +3044,33 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                     q.subjectId === ex.subjectId && isQuestionMatchingClass(q.classId, q.grade, student.classId)
                   ).length;
 
-                  const statusLabel = exIsDone
-                    ? 'Selesai Dikerjakan'
-                    : exIsLocked
-                      ? `Terkunci (${exSession?.violationsCount || 3}/${schoolSetting.maxViolations || 3})`
-                      : exCooldownSec > 0
-                        ? `Masa Tunggu (${formatCooldownMMSS(exCooldownSec)})`
-                        : exInProgress
-                          ? 'Sedang Dikerjakan'
-                          : exCheck.canStart
-                            ? 'Tersedia / Mulai Ujian'
-                            : exCheck.statusBadge;
+                  const statusLabel = exIsFloatingAutoSubmit
+                    ? 'Auto-Submit (3x Floating)'
+                    : exIsDone
+                      ? 'Selesai Dikerjakan'
+                      : exIsLocked
+                        ? `Terkunci (${exSession?.violationsCount || 3}/${schoolSetting.maxViolations || 3})`
+                        : exCooldownSec > 0
+                          ? `Masa Tunggu (${formatCooldownMMSS(exCooldownSec)})`
+                          : exInProgress
+                            ? 'Sedang Dikerjakan'
+                            : exCheck.canStart
+                              ? 'Tersedia / Mulai Ujian'
+                              : exCheck.statusBadge;
 
-                  const statusBadgeStyle = exIsDone
-                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                    : exIsLocked
-                      ? 'bg-rose-100 text-rose-800 border-rose-300'
-                      : exCooldownSec > 0
-                        ? 'bg-amber-100 text-amber-800 border-amber-300'
-                        : exInProgress
-                          ? 'bg-blue-100 text-blue-800 border-blue-300'
-                          : exCheck.canStart
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                            : exCheck.badgeClass;
+                  const statusBadgeStyle = exIsFloatingAutoSubmit
+                    ? 'bg-rose-100 text-rose-800 border-rose-300'
+                    : exIsDone
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                      : exIsLocked
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : exCooldownSec > 0
+                          ? 'bg-amber-100 text-amber-800 border-amber-300'
+                          : exInProgress
+                            ? 'bg-blue-100 text-blue-800 border-blue-300'
+                            : exCheck.canStart
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                              : exCheck.badgeClass;
 
                   return (
                     <button
@@ -3212,8 +3425,66 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     );
   }
 
-  // 2. If Locked out due to cheat violations
-  if (session.isLocked || session.status === 'locked') {
+  // 2A. Non-dismissible Final Termination Screen for 3x Floating Window Auto-Submit (checked BEFORE regular lock!)
+  const isCompletedFloatingAutoSubmit =
+    isSessionCompleted(session.status) &&
+    ((session.floatingWindowCount || 0) >= 3 ||
+      Boolean(session.lockReason?.toLowerCase().includes('floating window')));
+
+  if (isCompletedFloatingAutoSubmit) {
+    return (
+      <div className="fixed inset-0 z-[80] overflow-y-auto bg-rose-950/98 backdrop-blur-xl flex items-center justify-center p-4 sm:p-6 select-none">
+        <div className="max-w-lg w-full bg-white border-4 border-rose-600 rounded-2xl shadow-2xl p-6 sm:p-7 text-center space-y-5">
+          <div className="w-16 h-16 bg-rose-100 text-rose-600 border-2 border-rose-300 rounded-2xl flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-10 h-10" />
+          </div>
+
+          <div className="space-y-2">
+            <span className="inline-block text-[11px] font-mono font-extrabold uppercase tracking-wider text-white bg-rose-600 px-3 py-1 rounded-full">
+              AUTO-SUBMIT · 3x PELANGGARAN FLOATING WINDOW
+            </span>
+            <h2 className="text-xl sm:text-2xl font-extrabold text-rose-700 leading-tight">
+              UJIAN DIHENTIKAN &amp; DIKUMPULKAN OTOMATIS!
+            </h2>
+          </div>
+
+          <div className="p-4 bg-rose-50 border-2 border-rose-200 rounded-xl text-xs sm:text-sm text-rose-900 leading-relaxed font-medium text-left space-y-2">
+            <p>
+              <strong>UJIAN DIHENTIKAN &amp; DIKUMPULKAN OTOMATIS!</strong> Akun Anda telah terkunci karena terdeteksi membuka <strong>Floating Window sebanyak 3 kali</strong>. Jawaban terakhir Anda telah dikirim ke Operator/Admin.
+            </p>
+            <p className="text-[11px] text-rose-700 font-normal">
+              Mata Pelajaran: <strong>{exam.subjectName}</strong> ({exam.title}) · Peserta: <strong>{student.name}</strong> ({student.className})
+            </p>
+          </div>
+
+          {isQueuedOffline && (
+            <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex items-center justify-center gap-2">
+              <RefreshCw className={`w-4 h-4 text-amber-600 shrink-0 ${isAutoSyncingQueue ? 'animate-spin' : ''}`} />
+              <span>
+                Koneksi sempat terputus — sistem otomatis mengirim jawaban terakhir ke server Supabase begitu sinyal kembali.
+              </span>
+            </div>
+          )}
+
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 leading-relaxed">
+            Layar ujian ini tidak dapat ditutup atau dilanjutkan kembali. Hasil nilai dari jawaban terakhir Anda sudah tercatat di <strong>Rekap Nilai Dashboard Operator</strong>. Hubungi Pengawas/Operator apabila memerlukan penanganan lebih lanjut.
+          </div>
+
+          <button
+            type="button"
+            onClick={onExitExam}
+            className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Keluar dari Akun (Logout)</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 2B. If Locked out due to non-floating cheat violations
+  if (!isSessionCompleted(session.status) && (session.isLocked || session.status === 'locked')) {
     const lockedCountInfo = calculateUnlockCooldown(Math.max(1, session.lockCount || 1));
     return (
       <div className="max-w-lg mx-auto my-12 bg-white border-2 border-rose-500 rounded-2xl shadow-2xl p-6 text-center space-y-4">
@@ -3849,51 +4120,76 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       )}
 
       {/* Full-Screen Anti-Cheat Blackout Overlay (Immediately Hides Questions on Fullscreen Exit / Floating Window / Split Screen / Tab Switch) */}
-      {isShieldActive && (
-        <div
-          onClick={() => void handleRestoreExamFullscreenFromWarning()}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none cursor-pointer"
-        >
-          <div className="bg-slate-950/95 border-2 border-rose-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
-            <div className="w-16 h-16 rounded-2xl bg-rose-600/25 border border-rose-500 text-rose-400 flex items-center justify-center mx-auto animate-pulse">
-              <ShieldAlert className="w-9 h-9" />
+      {isShieldActive && (() => {
+        const fwCount = Math.max(
+          1,
+          Math.min(3, focusLostWarning?.floatingWindowCount || session.floatingWindowCount || 1)
+        );
+        const isFloatingWarning =
+          Boolean(focusLostWarning?.isFloatingWindow) && !focusLostWarning?.isFullscreenExit;
+        return (
+          <div
+            onClick={() => void handleRestoreExamFullscreenFromWarning()}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-rose-950/98 backdrop-blur-xl p-5 select-none cursor-pointer"
+          >
+            <div className="bg-slate-950/95 border-2 border-rose-500 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-4 text-white">
+              <div className="w-16 h-16 rounded-2xl bg-rose-600/25 border border-rose-500 text-rose-400 flex items-center justify-center mx-auto animate-pulse">
+                <ShieldAlert className="w-9 h-9" />
+              </div>
+              <div className="space-y-2">
+                <span className="inline-block text-[11px] font-mono font-bold px-3 py-1 rounded-full bg-rose-600 text-white tracking-wide">
+                  {isFloatingWarning
+                    ? `PERINGATAN KERAS FLOATING WINDOW (${fwCount}/3)`
+                    : `PELANGGARAN ${session.violationsCount || 1} / ${schoolSetting.maxViolations || 3}`}
+                </span>
+                <h3 className="text-lg font-extrabold text-white tracking-tight">
+                  {focusLostWarning?.isFullscreenExit
+                    ? 'KELUAR DARI MODE LAYAR PENUH!'
+                    : isFloatingWarning
+                      ? `PERINGATAN KERAS (${fwCount}/3)`
+                      : 'PERINGATAN PELANGGARAN!'}
+                </h3>
+                <p className="text-xs text-rose-100 leading-relaxed">
+                  {focusLostWarning?.isFullscreenExit
+                    ? 'Anda terdeteksi keluar dari mode layar penuh (Fullscreen). Pelanggaran telah dicatat dan soal ujian disembunyikan hingga Anda kembali ke layar penuh.'
+                    : isFloatingWarning
+                      ? `PERINGATAN KERAS (${fwCount}/3): Terdeteksi membuka Floating Window / Jendela Mengambang${focusLostWarning?.isSplitScreen ? ' atau Split Screen' : ''}! Pada pelanggaran ke-3, akun akan terkunci dan ujian otomatis dikumpulkan.`
+                      : focusLostWarning?.reason
+                        ? `${focusLostWarning.reason}. Tutup aplikasi/jendela mengambang dan aktifkan kembali layar penuh untuk melanjutkan.`
+                        : 'Terdeteksi membuka aplikasi lain / jendela mengambang (Floating Window). Tutup jendela mengambang tersebut dan kembali ke layar penuh.'}
+                </p>
+                <p className="text-[11px] text-amber-300 bg-amber-950/60 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">
+                  {isFloatingWarning ? (
+                    <>
+                      Soal ujian disembunyikan otomatis. Sisa toleransi Anda tinggal{' '}
+                      <strong>{Math.max(0, 3 - fwCount)} kali</strong> — pada percobaan ke-<strong>3/3</strong>, akun akan langsung <strong>dikunci</strong> dan seluruh jawaban terakhir <strong>dikumpulkan otomatis (Auto-Submit)</strong>!
+                    </>
+                  ) : (
+                    <>
+                      Soal ujian disembunyikan otomatis. Mencapai batas{' '}
+                      <strong>
+                        {schoolSetting.maxViolations || 3}/{schoolSetting.maxViolations || 3}
+                      </strong>{' '}
+                      pelanggaran akan langsung mengunci akun ujian Anda.
+                    </>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  void handleRestoreExamFullscreenFromWarning();
+                }}
+                className="w-full py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+              >
+                <Maximize className="w-4 h-4 shrink-0" />
+                <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
+              </button>
             </div>
-            <div className="space-y-2">
-              <span className="inline-block text-[11px] font-mono font-bold px-3 py-1 rounded-full bg-rose-600 text-white tracking-wide">
-                PELANGGARAN {session.violationsCount || 1} / {schoolSetting.maxViolations || 3}
-              </span>
-              <h3 className="text-lg font-extrabold text-white tracking-tight">
-                {focusLostWarning?.isFullscreenExit
-                  ? 'KELUAR DARI MODE LAYAR PENUH!'
-                  : 'PERINGATAN PELANGGARAN!'}
-              </h3>
-              <p className="text-xs text-rose-100 leading-relaxed">
-                {focusLostWarning?.isFullscreenExit
-                  ? 'Anda terdeteksi keluar dari mode layar penuh (Fullscreen). Pelanggaran telah dicatat dan soal ujian disembunyikan hingga Anda kembali ke layar penuh.'
-                  : focusLostWarning?.isSplitScreen
-                    ? 'Terdeteksi mengaktifkan mode Split Screen / mengecilkan layar ujian. Kembalikan browser ujian ke layar penuh dan ketuk tombol di bawah untuk melanjutkan.'
-                    : focusLostWarning?.reason
-                      ? `${focusLostWarning.reason}. Tutup aplikasi/jendela mengambang dan aktifkan kembali layar penuh untuk melanjutkan.`
-                      : 'Terdeteksi membuka aplikasi lain / jendela mengambang (Floating Window). Tutup jendela mengambang tersebut dan kembali ke layar penuh.'}
-              </p>
-              <p className="text-[11px] text-amber-300 bg-amber-950/60 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">
-                Soal ujian disembunyikan otomatis. Mencapai batas <strong>{schoolSetting.maxViolations || 3}/{schoolSetting.maxViolations || 3}</strong> pelanggaran akan langsung mengunci akun ujian Anda.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={e => {
-                e.stopPropagation();
-                void handleRestoreExamFullscreenFromWarning();
-              }}
-              className="w-full py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
-            >
-              <Maximize className="w-4 h-4 shrink-0" />
-              <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
-            </button>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Hard Blocking Full-Screen Warning Modal for Violation 1/3 and 2/3 */}
       {!isShieldActive && violationAlert && violationAlert.show && (

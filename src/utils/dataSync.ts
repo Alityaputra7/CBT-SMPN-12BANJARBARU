@@ -30,6 +30,7 @@ export interface PersistedStudentSession {
   current_question_index?: number;
   time_remaining_seconds?: number;
   violations_count?: number;
+  floating_window_count?: number;
   is_locked?: boolean;
   lock_count?: number;
   logout_count?: number;
