@@ -700,10 +700,107 @@ async function upsertCompactSubmitRow(
 }
 
 /**
- * Shared upsert helper: prioritizes composite (nis, exam_id) conflict key,
- * wrapped in automatic jittered retry for transient network / 429 / 503 errors.
+ * Explicit column projections for Ultra-Low Traffic Mode (ZERO `SELECT *` anywhere):
+ * - `SESSION_MONITOR_COLUMNS`: excludes `answers_json` to cut Operator polling egress by ~90%.
+ * - `SESSION_FULL_COLUMNS`: includes `answers_json` strictly for single-student hydration, Breakdown modal, Guru Essay Grading, or Score Recalculation.
  */
-async function upsertSessionRow(row: SupabaseExamSessionRow) {
+const SESSION_MONITOR_COLUMNS_BASE =
+  'id,student_id,student_nis,nis,student_name,class_id,class_name,exam_id,exam_title,status,answered_count,total_questions,score,score_pg,score_essay,final_score,is_passed,violation_count,is_locked,lock_reason,lock_count,logout_count,unlock_cooldown_until,time_remaining_seconds,extra_time_minutes,current_question_index,device_info,device_session_id,is_online,last_heartbeat,admin_action_at,started_at,submitted_at,updated_at';
+const SESSION_MONITOR_COLUMNS = `${SESSION_MONITOR_COLUMNS_BASE},floating_window_count`;
+const SESSION_FULL_COLUMNS_BASE = `${SESSION_MONITOR_COLUMNS_BASE},answers_json`;
+const SESSION_FULL_COLUMNS = `${SESSION_MONITOR_COLUMNS},answers_json`;
+
+const VIOLATION_LOG_COLUMNS =
+  'id,session_id,student_id,student_name,nis,class_name,exam_id,exam_title,violation_type,description,violation_number,action_taken,created_at';
+
+const EXAM_SCHEDULE_COLUMNS =
+  'id,exam_title,subject_id,subject_name,class_ids,class_names,scheduled_date,start_time,end_time,duration_minutes,kkm,token,token_required,randomize_questions,randomize_options,question_bank_id,total_questions,status,is_active,updated_at';
+
+const QUESTION_COLUMNS =
+  'id,bank_id,number,type,subject_id,class_id,grade,prompt,image_url,option_images,options_json,matching_pairs_json,matching_right_options_json,statements_json,correct_answers_json,correct_answer_text,essay_rubric,points,difficulty,updated_at';
+
+let floatingWindowColumnUnavailable = false;
+
+function getSessionSelectColumns(includeAnswers: boolean): string {
+  if (floatingWindowColumnUnavailable) {
+    return includeAnswers ? SESSION_FULL_COLUMNS_BASE : SESSION_MONITOR_COLUMNS_BASE;
+  }
+  return includeAnswers ? SESSION_FULL_COLUMNS : SESSION_MONITOR_COLUMNS;
+}
+
+// Versioned + timestamped localStorage cache for Schedules & Questions (prevents repeated SELECT queries on reload/menu switches)
+const SCHEDULES_CACHE_STORAGE_KEY = 'cbt_supabase_cache_schedules_v1';
+const QUESTIONS_CACHE_STORAGE_KEY = 'cbt_supabase_cache_questions_v1';
+const CACHE_SCHEMA_VERSION = 2;
+const DEFAULT_STATIC_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+interface TimestampedCachePayload<T> {
+  version: number;
+  cachedAt: number;
+  data: T;
+}
+
+function readTimestampedCache<T>(key: string, maxAgeMs = DEFAULT_STATIC_CACHE_TTL_MS): T | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as TimestampedCachePayload<T>;
+    if (!parsed || parsed.version !== CACHE_SCHEMA_VERSION || typeof parsed.cachedAt !== 'number') {
+      return null;
+    }
+    if (Date.now() - parsed.cachedAt > maxAgeMs) {
+      return null;
+    }
+    return parsed.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTimestampedCache<T>(key: string, data: T): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const payload: TimestampedCachePayload<T> = {
+      version: CACHE_SCHEMA_VERSION,
+      cachedAt: Date.now(),
+      data,
+    };
+    window.localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // Ignore localStorage quota overflow safely
+  }
+}
+
+export function invalidateExamSchedulesCache(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SCHEDULES_CACHE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function invalidateQuestionsCache(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(QUESTIONS_CACHE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+/**
+ * Shared upsert helper: prioritizes composite (nis, exam_id) conflict key,
+ * omits `.select()` response echo to eliminate unnecessary egress,
+ * and wraps in automatic jittered retry for transient network / 429 / 503 errors.
+ */
+async function upsertSessionRow(row: SupabaseExamSessionRow): Promise<{
+  data: SupabaseExamSessionRow | null;
+  error: { message?: string; details?: string | null; hint?: string | null; code?: string } | null;
+}> {
   if (!supabase) {
     return {
       data: null,
@@ -716,40 +813,43 @@ async function upsertSessionRow(row: SupabaseExamSessionRow) {
   }
 
   const client = supabase;
-  return withNetworkRetry(async () => {
+  const res = await withNetworkRetry(async () => {
     let payload: Partial<SupabaseExamSessionRow> = row;
-    let res = await client
-      .from('cbt_exam_sessions')
-      .upsert(payload, { onConflict: 'nis,exam_id' })
-      .select()
-      .maybeSingle();
+    if (floatingWindowColumnUnavailable) {
+      const { floating_window_count: _ignored, ...stripped } = payload;
+      void _ignored;
+      payload = stripped;
+    }
 
-    if (isMissingFloatingColumnError(res.error)) {
+    let upsertRes = await client
+      .from('cbt_exam_sessions')
+      .upsert(payload, { onConflict: 'nis,exam_id' });
+
+    if (isMissingFloatingColumnError(upsertRes.error)) {
+      floatingWindowColumnUnavailable = true;
       const { floating_window_count: _ignored, ...fallbackRow } = payload;
       void _ignored;
       payload = fallbackRow;
-      res = await client
+      upsertRes = await client
         .from('cbt_exam_sessions')
-        .upsert(payload, { onConflict: 'nis,exam_id' })
-        .select()
-        .maybeSingle();
+        .upsert(payload, { onConflict: 'nis,exam_id' });
     }
 
     if (
-      res.error &&
-      (res.error.code === '42P10' ||
-        res.error.code === '23505' ||
-        res.error.message?.includes('ON CONFLICT'))
+      upsertRes.error &&
+      (upsertRes.error.code === '42P10' ||
+        upsertRes.error.code === '23505' ||
+        upsertRes.error.message?.includes('ON CONFLICT'))
     ) {
-      res = await client
+      upsertRes = await client
         .from('cbt_exam_sessions')
-        .upsert(payload, { onConflict: 'id' })
-        .select()
-        .maybeSingle();
+        .upsert(payload, { onConflict: 'id' });
     }
 
-    return res;
+    return upsertRes;
   }, 4);
+
+  return { data: null, error: res.error };
 }
 
 /**
@@ -1948,17 +2048,39 @@ export async function fetchStudentSessionStatusFromSupabase(
 
   try {
     const client = supabase;
-    const { data, error } = await withNetworkRetry(
-      async () =>
-        client
+    const runSelectByNis = async (): Promise<{
+      data: SupabaseExamSessionRow[] | null;
+      error: { code?: string; message: string } | null;
+    }> => {
+      const firstRes = await client
+        .from('cbt_exam_sessions')
+        .select(getSessionSelectColumns(true))
+        .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
+        .eq('exam_id', cleanExamId)
+        .order('updated_at', { ascending: false })
+        .limit(1);
+
+      if (isMissingFloatingColumnError(firstRes.error)) {
+        floatingWindowColumnUnavailable = true;
+        const fallbackRes = await client
           .from('cbt_exam_sessions')
-          .select('*')
+          .select(SESSION_FULL_COLUMNS_BASE as string)
           .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
           .eq('exam_id', cleanExamId)
           .order('updated_at', { ascending: false })
-          .limit(1),
-      4
-    );
+          .limit(1);
+        return {
+          data: fallbackRes.data as unknown as SupabaseExamSessionRow[] | null,
+          error: fallbackRes.error,
+        };
+      }
+      return {
+        data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
+        error: firstRes.error,
+      };
+    };
+
+    const { data, error } = await withNetworkRetry(runSelectByNis, 4);
 
     if (error) {
       console.warn('[Supabase] fetchStudentSessionStatus failed:', error.message);
@@ -1968,23 +2090,42 @@ export async function fetchStudentSessionStatusFromSupabase(
     if (data && data.length > 0) {
       return {
         found: true,
-        session: mapSupabaseRowToSession(data[0] as SupabaseExamSessionRow),
+        session: mapSupabaseRowToSession(data[0]),
       };
     }
 
     // Fallback query by deterministic composite ID (current `${nis}_${examId}` & legacy `sess-${nis}-${examId}`)
     const detId = buildDeterministicSessionId(cleanNis, cleanExamId);
     const legacyDetId = `sess-${cleanNis}-${cleanExamId}`;
-    const byId = await withNetworkRetry(
-      async () =>
-        client
+    const byId = await withNetworkRetry(async (): Promise<{
+      data: SupabaseExamSessionRow[] | null;
+      error: { code?: string; message: string } | null;
+    }> => {
+      const firstRes = await client
+        .from('cbt_exam_sessions')
+        .select(getSessionSelectColumns(true))
+        .in('id', [detId, legacyDetId])
+        .order('updated_at', { ascending: false })
+        .limit(1);
+
+      if (isMissingFloatingColumnError(firstRes.error)) {
+        floatingWindowColumnUnavailable = true;
+        const fallbackRes = await client
           .from('cbt_exam_sessions')
-          .select('*')
+          .select(SESSION_FULL_COLUMNS_BASE as string)
           .in('id', [detId, legacyDetId])
           .order('updated_at', { ascending: false })
-          .limit(1),
-      4
-    );
+          .limit(1);
+        return {
+          data: fallbackRes.data as unknown as SupabaseExamSessionRow[] | null,
+          error: fallbackRes.error,
+        };
+      }
+      return {
+        data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
+        error: firstRes.error,
+      };
+    }, 4);
 
     if (byId.error) {
       return { found: false, session: null, error: byId.error.message };
@@ -1993,7 +2134,7 @@ export async function fetchStudentSessionStatusFromSupabase(
     if (byId.data && byId.data.length > 0) {
       return {
         found: true,
-        session: mapSupabaseRowToSession(byId.data[0] as SupabaseExamSessionRow),
+        session: mapSupabaseRowToSession(byId.data[0]),
       };
     }
 
@@ -2014,9 +2155,8 @@ export async function fetchStudentSessionFromSupabase(
 }
 
 /**
- * Fetches ALL exam sessions belonging to a specific student NIS across every `exam_id`.
- * Enables the student's Exam Schedule List to display per-exam status
- * (`Selesai Dikerjakan`, `Lanjutkan Ujian`, `Terkunci`, `Tersedia / Mulai Ujian`) accurately.
+ * Fetches ALL exam sessions belonging to a specific student NIS across every `exam_id`
+ * using explicit column projection (never `SELECT *`).
  */
 export async function fetchAllStudentSessionsFromSupabase(
   nis: string
@@ -2030,15 +2170,33 @@ export async function fetchAllStudentSessionsFromSupabase(
   }
   try {
     const client = supabase;
-    const { data, error } = await withNetworkRetry(
-      async () =>
-        client
+    const { data, error } = await withNetworkRetry(async (): Promise<{
+      data: SupabaseExamSessionRow[] | null;
+      error: { code?: string; message: string; details?: string; hint?: string } | null;
+    }> => {
+      const firstRes = await client
+        .from('cbt_exam_sessions')
+        .select(getSessionSelectColumns(true))
+        .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
+        .order('updated_at', { ascending: false });
+
+      if (isMissingFloatingColumnError(firstRes.error)) {
+        floatingWindowColumnUnavailable = true;
+        const fallbackRes = await client
           .from('cbt_exam_sessions')
-          .select('*')
+          .select(SESSION_FULL_COLUMNS_BASE as string)
           .or(`nis.eq.${cleanNis},student_nis.eq.${cleanNis}`)
-          .order('updated_at', { ascending: false }),
-      4
-    );
+          .order('updated_at', { ascending: false });
+        return {
+          data: fallbackRes.data as unknown as SupabaseExamSessionRow[] | null,
+          error: fallbackRes.error,
+        };
+      }
+      return {
+        data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
+        error: firstRes.error,
+      };
+    }, 4);
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2046,7 +2204,7 @@ export async function fetchAllStudentSessionsFromSupabase(
       return { sessions: null, error: exactMessage };
     }
     return {
-      sessions: (data || []).map(row => mapSupabaseRowToSession(row as SupabaseExamSessionRow)),
+      sessions: (data || []).map(row => mapSupabaseRowToSession(row)),
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -2055,23 +2213,52 @@ export async function fetchAllStudentSessionsFromSupabase(
   }
 }
 
-export async function fetchExamResultsWithStatusFromSupabase(): Promise<FetchExamResultsWithStatus> {
+/**
+ * Fetches all exam sessions for Operator/Guru dashboard using explicit column projection.
+ * Defaults to `includeAnswers: false` (EXCLUDES heavy `answers_json` JSONB column) so
+ * Operator monitoring & Rekap Nilai refreshes cut Database Egress by ~90%.
+ * Pass `{ includeAnswers: true }` strictly when Guru opens Essay Grading or Operator runs Score Recalculation.
+ */
+export async function fetchExamResultsWithStatusFromSupabase(options?: {
+  includeAnswers?: boolean;
+}): Promise<FetchExamResultsWithStatus> {
   if (!isSupabaseConfigured || !supabase) {
     return {
       sessions: null,
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
     };
   }
+  const includeAnswers = Boolean(options?.includeAnswers);
   try {
     const client = supabase;
-    const { data, error } = await withNetworkRetry(
-      async () =>
-        client
+    const { data, error } = await withNetworkRetry(async (): Promise<{
+      data: SupabaseExamSessionRow[] | null;
+      error: { code?: string; message: string; details?: string; hint?: string } | null;
+    }> => {
+      const firstRes = await client
+        .from('cbt_exam_sessions')
+        .select(getSessionSelectColumns(includeAnswers))
+        .order('updated_at', { ascending: false });
+
+      if (isMissingFloatingColumnError(firstRes.error)) {
+        floatingWindowColumnUnavailable = true;
+        const fallbackCols: string = includeAnswers
+          ? SESSION_FULL_COLUMNS_BASE
+          : SESSION_MONITOR_COLUMNS_BASE;
+        const fallbackRes = await client
           .from('cbt_exam_sessions')
-          .select('*')
-          .order('updated_at', { ascending: false }),
-      4
-    );
+          .select(fallbackCols)
+          .order('updated_at', { ascending: false });
+        return {
+          data: fallbackRes.data as unknown as SupabaseExamSessionRow[] | null,
+          error: fallbackRes.error,
+        };
+      }
+      return {
+        data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
+        error: firstRes.error,
+      };
+    }, 4);
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2079,7 +2266,7 @@ export async function fetchExamResultsWithStatusFromSupabase(): Promise<FetchExa
       return { sessions: null, error: exactMessage };
     }
     return {
-      sessions: (data || []).map(row => mapSupabaseRowToSession(row as SupabaseExamSessionRow)),
+      sessions: (data || []).map(row => mapSupabaseRowToSession(row)),
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -2088,8 +2275,10 @@ export async function fetchExamResultsWithStatusFromSupabase(): Promise<FetchExa
   }
 }
 
-export async function fetchExamResultsFromSupabase(): Promise<StudentExamSession[] | null> {
-  const res = await fetchExamResultsWithStatusFromSupabase();
+export async function fetchExamResultsFromSupabase(options?: {
+  includeAnswers?: boolean;
+}): Promise<StudentExamSession[] | null> {
+  const res = await fetchExamResultsWithStatusFromSupabase(options);
   return res.sessions;
 }
 
@@ -2108,7 +2297,7 @@ export async function fetchViolationLogsWithStatusFromSupabase(
       async () =>
         client
           .from('cbt_violation_logs')
-          .select('*')
+          .select(VIOLATION_LOG_COLUMNS)
           .order('created_at', { ascending: false })
           .limit(limitCount),
       4
@@ -2120,7 +2309,7 @@ export async function fetchViolationLogsWithStatusFromSupabase(
       return { logs: null, error: exactMessage };
     }
     return {
-      logs: (data || []).map(row => mapSupabaseViolationRow(row as SupabaseViolationLogRow)),
+      logs: (data || []).map(row => mapSupabaseViolationRow(row as unknown as SupabaseViolationLogRow)),
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -2375,12 +2564,14 @@ export function reconcileSessionsWithStudents(
   const scoreFreshness = (s: StudentExamSession) =>
     (s.updatedAt ? Date.parse(s.updatedAt) : 0) || s.lastHeartbeat || 0;
 
-  if (!options?.isFullSnapshot) {
-    existingLocalSessions.forEach(s => {
-      const key = `${(s.nis || s.studentId).trim()}__${s.examId}`;
+  const existingByKey = new Map<string, StudentExamSession>();
+  existingLocalSessions.forEach(s => {
+    const key = `${(s.nis || s.studentId).trim()}__${s.examId}`;
+    existingByKey.set(key, s);
+    if (!options?.isFullSnapshot) {
       byNisAndExam.set(key, s);
-    });
-  }
+    }
+  });
 
   remoteSessions.forEach(remote => {
     const cleanRemoteNis = (remote.nis || '').trim();
@@ -2389,6 +2580,15 @@ export function reconcileSessionsWithStudents(
     );
     const normalizedNis = (matchedStudent?.nis || cleanRemoteNis).trim();
     const normalizedStudentId = matchedStudent?.id || remote.studentId;
+    const key = `${normalizedNis || normalizedStudentId}__${remote.examId}`;
+    const existingLocal = existingByKey.get(key);
+    const remoteHasAnswers = Object.keys(remote.answers || {}).length > 0;
+    const shouldPreserveLocalAnswers =
+      !remoteHasAnswers &&
+      remote.status !== 'not_started' &&
+      (remote.answeredCount || 0) > 0 &&
+      Boolean(existingLocal && Object.keys(existingLocal.answers || {}).length > 0);
+
     const normalized: StudentExamSession = {
       ...remote,
       nis: normalizedNis,
@@ -2396,8 +2596,8 @@ export function reconcileSessionsWithStudents(
       studentName: matchedStudent?.name || remote.studentName,
       classId: matchedStudent?.classId || remote.classId,
       className: matchedStudent?.className || remote.className,
+      answers: shouldPreserveLocalAnswers && existingLocal ? existingLocal.answers : remote.answers,
     };
-    const key = `${normalizedNis || normalizedStudentId}__${normalized.examId}`;
     byNisAndExam.set(key, normalized);
   });
 
@@ -2469,105 +2669,9 @@ export function reconcileSessionsWithStudents(
 }
 
 /**
- * 6. SUPABASE REALTIME CHANNEL — OPERATOR & GURU LIVE MONITORING
- */
-export function subscribeToExamSessionsRealtime(callbacks: {
-  onSessionUpsert: (session: StudentExamSession) => void;
-  onViolationInsert?: (log: ExamViolationLog) => void;
-  onStatusChange?: (status: string) => void;
-}): () => void {
-  if (!isSupabaseConfigured || !supabase) {
-    return () => {};
-  }
-
-  const client = supabase;
-  const channel = client
-    .channel(`cbt-operator-monitoring-${Date.now()}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'cbt_exam_sessions',
-      },
-      payload => {
-        const record = (payload.new || payload.old) as SupabaseExamSessionRow | undefined;
-        if (record && (record.id || record.nis)) {
-          callbacks.onSessionUpsert(mapSupabaseRowToSession(record));
-        }
-      }
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: 'INSERT',
-        schema: 'public',
-        table: 'cbt_violation_logs',
-      },
-      payload => {
-        const record = payload.new as SupabaseViolationLogRow | undefined;
-        if (record && record.id && callbacks.onViolationInsert) {
-          callbacks.onViolationInsert(mapSupabaseViolationRow(record));
-        }
-      }
-    )
-    .subscribe(status => {
-      callbacks.onStatusChange?.(status);
-    });
-
-  return () => {
-    client.removeChannel(channel);
-  };
-}
-
-/**
- * 7. SUPABASE REALTIME CHANNEL — STUDENT AUTO-UNLOCK LISTENER
- * Subscribes by student NIS so any Operator unlock update on `(nis, exam_id)`
- * clears the lock screen immediately on the student's phone/laptop.
- */
-export function subscribeToStudentSessionLockRealtime(
-  sessionId: string,
-  studentNis: string,
-  examId: string,
-  onSessionChange: (updated: StudentExamSession) => void
-): () => void {
-  if (!isSupabaseConfigured || !supabase || (!sessionId && !studentNis)) {
-    return () => {};
-  }
-
-  const client = supabase;
-  const filterExpr = studentNis ? `nis=eq.${studentNis}` : `id=eq.${sessionId}`;
-  const channel = client
-    .channel(`cbt-student-session-${studentNis || sessionId}-${Date.now()}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'cbt_exam_sessions',
-        filter: filterExpr,
-      },
-      payload => {
-        const record = payload.new as SupabaseExamSessionRow | undefined;
-        if (
-          record &&
-          (record.id === sessionId ||
-            (record.exam_id === examId && (record.nis === studentNis || record.student_nis === studentNis)))
-        ) {
-          onSessionChange(mapSupabaseRowToSession(record));
-        }
-      }
-    )
-    .subscribe();
-
-  return () => {
-    client.removeChannel(channel);
-  };
-}
-
-/**
  * ============================================================================
- * 8. EXAM SCHEDULES (public.cbt_exam_schedules) — SUPABASE SSoT & REALTIME
+ * 6. EXAM SCHEDULES (public.cbt_exam_schedules) — CACHED ULTRA-LOW TRAFFIC MODE
+ * (All Supabase Realtime WebSocket channels removed to eliminate quota burn)
  * ============================================================================
  */
 export interface SupabaseExamScheduleRow {
@@ -2774,7 +2878,20 @@ export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): Exam
   };
 }
 
-export async function fetchExamSchedulesFromSupabase(): Promise<FetchExamSchedulesResult> {
+export async function fetchExamSchedulesFromSupabase(options?: {
+  forceRefresh?: boolean;
+  maxAgeMs?: number;
+}): Promise<FetchExamSchedulesResult & { fromCache?: boolean }> {
+  if (!options?.forceRefresh) {
+    const cached = readTimestampedCache<ExamSchedule[]>(
+      SCHEDULES_CACHE_STORAGE_KEY,
+      options?.maxAgeMs ?? DEFAULT_STATIC_CACHE_TTL_MS
+    );
+    if (Array.isArray(cached) && cached.length > 0) {
+      return { schedules: cached, fromCache: true };
+    }
+  }
+
   if (!isSupabaseConfigured || !supabase) {
     return {
       schedules: null,
@@ -2787,7 +2904,7 @@ export async function fetchExamSchedulesFromSupabase(): Promise<FetchExamSchedul
       async () =>
         client
           .from('cbt_exam_schedules')
-          .select('*')
+          .select(EXAM_SCHEDULE_COLUMNS)
           .order('scheduled_date', { ascending: true })
           .order('start_time', { ascending: true }),
       4
@@ -2799,11 +2916,13 @@ export async function fetchExamSchedulesFromSupabase(): Promise<FetchExamSchedul
       return { schedules: null, error: exactMessage };
     }
 
-    return {
-      schedules: (data || []).map(row =>
-        mapSupabaseRowToExamSchedule(row as SupabaseExamScheduleRow)
-      ),
-    };
+    const mapped = (data || []).map(row =>
+      mapSupabaseRowToExamSchedule(row as unknown as SupabaseExamScheduleRow)
+    );
+    if (mapped.length > 0) {
+      writeTimestampedCache(SCHEDULES_CACHE_STORAGE_KEY, mapped);
+    }
+    return { schedules: mapped, fromCache: false };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.warn('[Supabase] fetchExamSchedules network error:', exactMessage);
@@ -2825,13 +2944,11 @@ export async function upsertExamScheduleToSupabase(
   try {
     const client = supabase;
     const row = mapExamScheduleToSupabaseRow(exam);
-    const { data, error } = await withNetworkRetry(
+    const { error } = await withNetworkRetry(
       async () =>
         client
           .from('cbt_exam_schedules')
-          .upsert(row, { onConflict: 'id' })
-          .select()
-          .maybeSingle(),
+          .upsert(row, { onConflict: 'id' }),
       4
     );
 
@@ -2841,11 +2958,10 @@ export async function upsertExamScheduleToSupabase(
       return { success: false, schedule: exam, error: exactMessage };
     }
 
+    invalidateExamSchedulesCache();
     return {
       success: true,
-      schedule: data
-        ? mapSupabaseRowToExamSchedule(data as SupabaseExamScheduleRow)
-        : exam,
+      schedule: exam,
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -2880,6 +2996,7 @@ export async function upsertMultipleExamSchedulesToSupabase(
       console.error('[Supabase] batch upsertExamSchedules failed:', exactMessage);
       return { success: false, error: exactMessage };
     }
+    writeTimestampedCache(SCHEDULES_CACHE_STORAGE_KEY, exams);
     return { success: true };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -2914,43 +3031,13 @@ export async function deleteExamScheduleFromSupabase(
       console.error('[Supabase] deleteExamSchedule failed:', exactMessage);
       return { success: false, error: exactMessage };
     }
+    invalidateExamSchedulesCache();
     return { success: true };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.error('[Supabase] deleteExamSchedule network error:', exactMessage);
     return { success: false, error: exactMessage };
   }
-}
-
-export function subscribeToExamSchedulesRealtime(callbacks: {
-  onChange: () => void;
-  onStatusChange?: (status: string) => void;
-}): () => void {
-  if (!isSupabaseConfigured || !supabase) {
-    return () => {};
-  }
-
-  const client = supabase;
-  const channel = client
-    .channel(`cbt-exam-schedules-realtime-${Date.now()}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'cbt_exam_schedules',
-      },
-      () => {
-        callbacks.onChange();
-      }
-    )
-    .subscribe(status => {
-      callbacks.onStatusChange?.(status);
-    });
-
-  return () => {
-    client.removeChannel(channel);
-  };
 }
 
 // ============================================================================
@@ -3088,11 +3175,25 @@ export function mapSupabaseRowToQuestion(row: SupabaseQuestionRow): Question {
   };
 }
 
-export async function fetchQuestionsFromSupabase(): Promise<{
+export async function fetchQuestionsFromSupabase(options?: {
+  forceRefresh?: boolean;
+  maxAgeMs?: number;
+}): Promise<{
   questions: Question[] | null;
   error?: string;
   tableMissing?: boolean;
+  fromCache?: boolean;
 }> {
+  if (!options?.forceRefresh) {
+    const cached = readTimestampedCache<Question[]>(
+      QUESTIONS_CACHE_STORAGE_KEY,
+      options?.maxAgeMs ?? DEFAULT_STATIC_CACHE_TTL_MS
+    );
+    if (Array.isArray(cached) && cached.length > 0) {
+      return { questions: cached, fromCache: true };
+    }
+  }
+
   if (!isSupabaseConfigured || !supabase) {
     return { questions: null };
   }
@@ -3103,7 +3204,7 @@ export async function fetchQuestionsFromSupabase(): Promise<{
       async () =>
         client
           .from('cbt_questions')
-          .select('*')
+          .select(QUESTION_COLUMNS)
           .order('number', { ascending: true }),
       4
     );
@@ -3117,8 +3218,11 @@ export async function fetchQuestionsFromSupabase(): Promise<{
       return { questions: null, error: exactMessage };
     }
 
-    const mapped = ((data || []) as SupabaseQuestionRow[]).map(mapSupabaseRowToQuestion);
-    return { questions: mapped };
+    const mapped = ((data || []) as unknown as SupabaseQuestionRow[]).map(mapSupabaseRowToQuestion);
+    if (mapped.length > 0) {
+      writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, mapped);
+    }
+    return { questions: mapped, fromCache: false };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.error('[Supabase] fetchQuestions network error:', exactMessage);
@@ -3173,6 +3277,7 @@ export async function upsertMultipleQuestionsToSupabase(
         await waitMs(300);
       }
     }
+    invalidateQuestionsCache();
     return { success: true };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
@@ -3214,43 +3319,13 @@ export async function deleteQuestionsFromSupabase(
       console.error('[Supabase] deleteQuestions failed:', exactMessage);
       return { success: false, error: exactMessage };
     }
+    invalidateQuestionsCache();
     return { success: true };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.error('[Supabase] deleteQuestions network error:', exactMessage);
     return { success: false, error: exactMessage };
   }
-}
-
-export function subscribeToQuestionsRealtime(callbacks: {
-  onChange: () => void;
-  onStatusChange?: (status: string) => void;
-}): () => void {
-  if (!isSupabaseConfigured || !supabase) {
-    return () => {};
-  }
-
-  const client = supabase;
-  const channel = client
-    .channel(`cbt-questions-realtime-${Date.now()}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'cbt_questions',
-      },
-      () => {
-        callbacks.onChange();
-      }
-    )
-    .subscribe(status => {
-      callbacks.onStatusChange?.(status);
-    });
-
-  return () => {
-    client.removeChannel(channel);
-  };
 }
 
 

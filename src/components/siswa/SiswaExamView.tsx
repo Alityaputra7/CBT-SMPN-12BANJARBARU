@@ -539,6 +539,10 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
   }, [hasStarted, session.status]);
 
+  // Dirty flag: tracks whether student made new answer changes since the last cloud sync
+  // so 3-minute emergency sync ONLY sends a request if answers actually changed (0 requests if idle).
+  const hasUnsavedCloudDeltaRef = useRef<boolean>(false);
+
   const clearTextDebounceTimer = () => {
     if (textDebounceTimerRef.current) {
       clearTimeout(textDebounceTimerRef.current);
@@ -558,6 +562,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     if (switchedExam || isExplicitReset) {
       clearTextDebounceTimer();
       hasPendingTextSyncRef.current = false;
+      hasUnsavedCloudDeltaRef.current = false;
       if (switchedExam) {
         lastExamIdRef.current = exam.id;
         initialMountHydratedExamRef.current = null;
@@ -1581,8 +1586,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       setViolationAlert(null);
       setUnlockCheckNotice(null);
 
-      // If refresh merged newer local answers / tighter timer / online status, backfill via lightweight delta sync
-      if (isSupabaseConfigured && (needsRemoteBackfill || startedNow)) {
+      // Only backfill to Supabase if refresh genuinely merged newer unsynced local answers/state
+      if (isSupabaseConfigured && needsRemoteBackfill) {
         void syncLightweightStudentProgressToSupabase(
           { ...hydratedSession, isOnline: true, lastHeartbeat: Date.now() },
           questions.length
@@ -1608,9 +1613,18 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return { unlocked: false };
   };
 
-  // 1. Sync authoritative session snapshot from Supabase ONCE whenever exam opens/switches (local-first thereafter)
+  // 1. Ultra-Low Traffic Mount Check: ONLY query Supabase on mount if student is resuming an active/locked exam
+  // (Not-started exam cards already received their session status once on login — 0 extra SELECT queries).
   useEffect(() => {
     if (!isSupabaseConfigured || !student.nis || !exam.id) return;
+    const current = sessionRef.current;
+    const needsRemoteReconcile =
+      current.isLocked ||
+      current.status === 'locked' ||
+      current.status === 'in_progress' ||
+      hasStartedRef.current;
+    if (!needsRemoteReconcile) return;
+
     let cancelled = false;
     fetchStudentSessionStatusFromSupabase(student.nis, exam.id).then(res => {
       if (cancelled) return;
@@ -1621,9 +1635,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     };
   }, [student.nis, exam.id]);
 
-  // 2. NO Supabase Realtime WebSocket channels on student devices (saves ~90% concurrent connections).
-  // ONLY while the student's screen is actively LOCKED waiting for Operator unlock, run a gentle
-  // jittered status check (6-9s) in addition to the manual "Cek Status Kunci" button.
+  // 2. NO Supabase Realtime WebSocket channels on student devices.
+  // ONLY while the student's screen is actively LOCKED waiting for Operator unlock, run a low-frequency
+  // visibility-aware status check (15-20s with random jitter) alongside the manual "Cek Status Kunci" button.
   useEffect(() => {
     if (!session.isLocked && session.status !== 'locked') return;
 
@@ -1632,6 +1646,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const checkLockFromDb = async () => {
       if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       try {
         if (isSupabaseConfigured) {
           const res = await fetchStudentSessionStatusFromSupabase(student.nis, exam.id);
@@ -1656,7 +1671,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const scheduleNextCheck = () => {
       if (cancelled) return;
-      const jitterMs = 6000 + Math.floor(Math.random() * 3000);
+      const jitterMs = 15_000 + Math.floor(Math.random() * 5_000);
       unlockTimer = setTimeout(async () => {
         await checkLockFromDb();
         scheduleNextCheck();
@@ -1845,6 +1860,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       if (!syncRes.success && !syncRes.skipped && syncRes.error) {
         reportSyncError(`Gagal menyimpan status mulai ujian ke Supabase: ${syncRes.error}`);
       } else if (syncRes.success) {
+        hasUnsavedCloudDeltaRef.current = false;
         clearSyncError();
       }
     }
@@ -1917,9 +1933,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return () => clearInterval(timer);
   }, [hasStarted, session.status, session.isLocked, isInCooldown]);
 
-  // Batched Auto-Save + Random Jitter (60 seconds + 0..10 seconds random jitter per device):
-  // Prevents hundreds of phones from hitting Supabase simultaneously (`Load failed`) while
-  // keeping Operator Dashboard updated via lightweight delta payloads (answers_json, current_question_index, time_remaining_seconds).
+  // Ultra-Low Traffic Emergency Periodic Sync: every 3 minutes (180s) + random jitter (0–20s),
+  // AND strictly skipped if no new answer changes occurred since the last sync (`hasUnsavedCloudDeltaRef`).
+  // Keeps 1 student over a 90-minute exam at <= 15-30 total requests (safe for 500+ concurrent students on Free Tier).
   useEffect(() => {
     if (!hasStarted || session.status !== 'in_progress' || session.isLocked) return;
 
@@ -1928,11 +1944,16 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const scheduleNextBatchedSync = () => {
       if (cancelled) return;
-      const delayMs = 60_000 + Math.floor(Math.random() * 10_000);
-      batchedSyncTimer = setTimeout(() => {
+      const delayMs = 180_000 + Math.floor(Math.random() * 20_000);
+      batchedSyncTimer = setTimeout(async () => {
         if (cancelled) return;
         const latest = sessionRef.current;
-        if (latest.isLocked || latest.status !== 'in_progress' || isSubmittingRef.current) {
+        if (
+          latest.isLocked ||
+          latest.status !== 'in_progress' ||
+          isSubmittingRef.current ||
+          !hasUnsavedCloudDeltaRef.current
+        ) {
           scheduleNextBatchedSync();
           return;
         }
@@ -1941,7 +1962,22 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           isOnline: true,
           lastHeartbeat: Date.now()
         });
-        updateSessionWithSync(activeSession, true, { lightweight: true, silentError: true });
+        updateSessionWithSync(activeSession, false);
+        if (isSupabaseConfigured) {
+          setSaveStatus('saving');
+          const res = await syncLightweightStudentProgressToSupabase(activeSession, questions.length);
+          if (!cancelled) {
+            if (res.success) {
+              hasUnsavedCloudDeltaRef.current = false;
+              clearSyncError();
+            } else if (!res.skipped && res.error) {
+              console.warn('[CBT Emergency 3m Sync] Ditunda ke siklus berikutnya (jawaban aman di lokal):', res.error);
+            }
+            if (!hasPendingTextSyncRef.current) {
+              setSaveStatus('saved');
+            }
+          }
+        }
         scheduleNextBatchedSync();
       }, delayMs);
     };
@@ -2580,10 +2616,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   }, [hasStarted, session.status, session.isLocked, isInCooldown, schoolSetting.maxViolations]);
 
   // Discrete answer handler (PG, PG Kompleks, Benar/Salah, Mencocokkan, Ragu-ragu):
-  // Instant 0ms local state + localStorage persistence (NO per-click Supabase write; synced automatically every 60s+jitter or on Submit)
+  // 100% Local-First (0ms localStorage write, 0 Supabase requests per click; synced via 3m+jitter emergency sync or Submit)
   const applyAnswersUpdate = (updatedAnswers: StudentExamSession['answers']) => {
     localAnswersRef.current = updatedAnswers;
     setLocalAnswers(updatedAnswers);
+    hasUnsavedCloudDeltaRef.current = true;
     persistLocalProgressSnapshot({ answers: updatedAnswers });
     triggerSaveIndicator();
   };
@@ -2626,8 +2663,8 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   };
 
   // Essay (`uraian`) & Short Answer (`isian`) handler:
-  // 100% instant local state + synchronous localStorage write (0ms lag, ZERO Supabase requests while typing;
-  // synced automatically in batched 60s+jitter intervals and immediately on Submit).
+  // 100% Local-First instant localStorage write (0ms lag, 0 Supabase requests while typing;
+  // synced automatically in 3m+jitter emergency sync when changed and immediately on Submit).
   const handleTextAnswerChange = (questionId: string, text: string) => {
     const latest = sessionRef.current;
     if (latest.isLocked || latest.status === 'locked') return;
@@ -2645,6 +2682,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     localAnswersRef.current = updatedAnswers;
     setLocalAnswers(updatedAnswers);
+    hasUnsavedCloudDeltaRef.current = true;
 
     // Synchronously snapshot to localStorage so sudden refresh or offline drop never loses a single character
     const localSnapshot = buildLocalSessionSnapshot({ answers: updatedAnswers });
@@ -2800,6 +2838,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       // Cancel any pending essay debounce and guarantee the very latest localAnswers are persisted & submitted
       clearTextDebounceTimer();
       hasPendingTextSyncRef.current = false;
+      hasUnsavedCloudDeltaRef.current = false;
       const latestSnapshot = buildLocalSessionSnapshot({
         answers: localAnswersRef.current,
         ...(typeof options?.floatingWindowCount === 'number'

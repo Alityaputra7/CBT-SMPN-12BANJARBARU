@@ -93,7 +93,9 @@ import {
   unlockStudentSessionInSupabase,
   calculateUnlockCooldown,
   formatCooldownMMSS,
-  syncMultipleSessionsWithDetails
+  syncMultipleSessionsWithDetails,
+  fetchStudentSessionStatusFromSupabase,
+  fetchExamResultsWithStatusFromSupabase
 } from '../../services/supabaseExamService';
 
 interface OperatorDashboardProps {
@@ -170,6 +172,25 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
   const [resetTargetSession, setResetTargetSession] = useState<StudentExamSession | null>(null);
   const [breakdownTargetSession, setBreakdownTargetSession] = useState<StudentExamSession | null>(null);
+  const [loadingBreakdownId, setLoadingBreakdownId] = useState<string | null>(null);
+
+  const handleOpenBreakdownModal = async (target: StudentExamSession) => {
+    const hasAnswers = Object.keys(target.answers || {}).length > 0;
+    const expectsAnswers = (target.answeredCount || 0) > 0 || target.status !== 'not_started';
+    if (isSupabaseConfigured && !hasAnswers && expectsAnswers && target.nis && target.examId) {
+      setLoadingBreakdownId(target.id);
+      try {
+        const res = await fetchStudentSessionStatusFromSupabase(target.nis, target.examId);
+        if (res.found && res.session) {
+          setBreakdownTargetSession(res.session);
+          return;
+        }
+      } finally {
+        setLoadingBreakdownId(null);
+      }
+    }
+    setBreakdownTargetSession(target);
+  };
 
   const handleOpenResetSingle = (session: StudentExamSession) => {
     setResetTargetSession(session);
@@ -966,7 +987,23 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       const changedSessions: StudentExamSession[] = [];
       let checkedCount = 0;
 
-      const nextSessions = sessions.map(sess => {
+      // Monitoring polls omit `answers_json` to save egress; fetch full answers on-demand strictly for recalculation
+      let sourceSessions = sessions;
+      if (isSupabaseConfigured) {
+        const fullRes = await fetchExamResultsWithStatusFromSupabase({ includeAnswers: true });
+        if (fullRes.sessions && fullRes.sessions.length > 0) {
+          const fullByKey = new Map(
+            fullRes.sessions.map(s => [`${(s.nis || s.studentId).trim()}__${s.examId}`, s])
+          );
+          sourceSessions = sessions.map(sess => {
+            const key = `${(sess.nis || sess.studentId).trim()}__${sess.examId}`;
+            const remoteFull = fullByKey.get(key);
+            return remoteFull ? { ...sess, answers: remoteFull.answers } : sess;
+          });
+        }
+      }
+
+      const nextSessions = sourceSessions.map(sess => {
         if (!matchingExamIds.has(sess.examId)) return sess;
         if (
           selectedClassFilter !== 'all' &&
@@ -1284,14 +1321,18 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     Pemantauan Ujian Siswa Secara Real-Time
                   </h3>
                   <span className={`inline-flex items-center gap-1.5 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border ${
-                    isSupabaseConfigured && realtimeStatus === 'SUBSCRIBED'
-                      ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-                      : 'text-blue-700 bg-blue-50 border-blue-200'
+                    isSupabaseConfigured && realtimeStatus === 'PAUSED'
+                      ? 'text-amber-700 bg-amber-50 border-amber-200'
+                      : isSupabaseConfigured
+                        ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                        : 'text-blue-700 bg-blue-50 border-blue-200'
                   }`}>
-                    <Radio className="w-3 h-3 animate-pulse" />
-                    {isSupabaseConfigured && realtimeStatus === 'SUBSCRIBED'
-                      ? `Supabase Realtime LIVE${lastSyncTime ? ` · ${lastSyncTime}` : ''}`
-                      : `Auto-Sync 3 Detik ${lastSyncTime ? `(${lastSyncTime})` : ''}`}
+                    <Radio className={`w-3 h-3 ${realtimeStatus === 'PAUSED' ? '' : 'animate-pulse'}`} />
+                    {isSupabaseConfigured
+                      ? realtimeStatus === 'PAUSED'
+                        ? `Hemat Kuota · Jeda (Tab Tidak Aktif)`
+                        : `Hemat Kuota · Auto-Refresh 30d${lastSyncTime ? ` · ${lastSyncTime}` : ''}`
+                      : `Auto-Sync Lokal${lastSyncTime ? ` (${lastSyncTime})` : ''}`}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -2688,7 +2729,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </h3>
                   {lastSyncTime && (
                     <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                      {isSupabaseConfigured && realtimeStatus === 'SUBSCRIBED' ? 'Supabase Live' : 'Sync'}: {lastSyncTime}
+                      {isSupabaseConfigured ? 'Sync 30d' : 'Sync'}: {lastSyncTime}
                     </span>
                   )}
                 </div>
@@ -2971,12 +3012,13 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             <div className="inline-flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setBreakdownTargetSession(r.rawSession!)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                                onClick={() => void handleOpenBreakdownModal(r.rawSession!)}
+                                disabled={loadingBreakdownId === r.rawSession.id}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer disabled:opacity-60"
                                 title="Lihat rincian koreksi jawaban & perolehan poin parsial siswa ini"
                               >
                                 <Eye className="w-3 h-3 text-blue-600" />
-                                <span>Rincian</span>
+                                <span>{loadingBreakdownId === r.rawSession.id ? 'Memuat...' : 'Rincian'}</span>
                               </button>
                               <button
                                 type="button"

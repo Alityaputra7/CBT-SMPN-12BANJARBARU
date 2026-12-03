@@ -60,9 +60,7 @@ import { isSupabaseConfigured } from './lib/supabaseClient';
 import {
   fetchExamResultsWithStatusFromSupabase,
   fetchViolationLogsWithStatusFromSupabase,
-  fetchStudentSessionStatusFromSupabase,
   fetchAllStudentSessionsFromSupabase,
-  subscribeToExamSessionsRealtime,
   syncSessionProgressWithDetails,
   syncMultipleSessionsWithDetails,
   reconcileSessionsWithStudents,
@@ -72,11 +70,9 @@ import {
   upsertExamScheduleToSupabase,
   upsertMultipleExamSchedulesToSupabase,
   deleteExamScheduleFromSupabase,
-  subscribeToExamSchedulesRealtime,
   fetchQuestionsFromSupabase,
   upsertMultipleQuestionsToSupabase,
   deleteQuestionsFromSupabase,
-  subscribeToQuestionsRealtime,
   getPendingSubmissions,
   flushPendingSubmissionsToSupabase,
   recordForcedLogoutToSupabase,
@@ -470,14 +466,17 @@ export default function App() {
     });
   };
 
-  // Explicit refresh of Exam Schedules directly from Supabase (public.cbt_exam_schedules)
+  // Explicit refresh of Exam Schedules (uses localStorage cache by default unless `forceRefresh: true`)
   const handleRefreshSchedulesFromSupabase = async (options?: {
     silent?: boolean;
     forStudent?: Student | null;
+    forceRefresh?: boolean;
   }): Promise<ExamSchedule[] | null> => {
     if (!isSupabaseConfigured) return null;
 
-    const res = await fetchExamSchedulesFromSupabase();
+    const res = await fetchExamSchedulesFromSupabase({
+      forceRefresh: Boolean(options?.forceRefresh),
+    });
     if (res.error) {
       if (!options?.silent) {
         setSupabaseSyncError(`Gagal memuat jadwal ujian dari Supabase: ${res.error}`);
@@ -508,12 +507,25 @@ export default function App() {
     return res.schedules;
   };
 
-  // Explicit refresh from Supabase (used by Operator Monitor Real-Time, Auto-Sync 3s & Rekap Nilai)
-  const handleRefreshFromSupabase = async () => {
+  // Explicit / 30s Operator refresh from Supabase:
+  // Uses lightweight column projection (excludes heavy `answers_json`) by default to protect Supabase Egress quota.
+  const handleRefreshFromSupabase = async (options?: {
+    includeAnswers?: boolean;
+    forceRefreshSchedules?: boolean;
+  }) => {
+    const includeAnswers = Boolean(options?.includeAnswers);
+    const shouldFetchSchedules = Boolean(options?.forceRefreshSchedules);
+
     const [supSessionsRes, supLogsRes, supSchedulesRes, serverRes] = await Promise.all([
-      isSupabaseConfigured ? fetchExamResultsWithStatusFromSupabase() : Promise.resolve({ sessions: null, error: undefined as string | undefined }),
-      isSupabaseConfigured ? fetchViolationLogsWithStatusFromSupabase() : Promise.resolve({ logs: null, error: undefined as string | undefined }),
-      isSupabaseConfigured ? fetchExamSchedulesFromSupabase() : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
+      isSupabaseConfigured
+        ? fetchExamResultsWithStatusFromSupabase({ includeAnswers })
+        : Promise.resolve({ sessions: null, error: undefined as string | undefined }),
+      isSupabaseConfigured
+        ? fetchViolationLogsWithStatusFromSupabase()
+        : Promise.resolve({ logs: null, error: undefined as string | undefined }),
+      isSupabaseConfigured && shouldFetchSchedules
+        ? fetchExamSchedulesFromSupabase({ forceRefresh: true })
+        : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
       isSupabaseConfigured ? Promise.resolve(null) : fetchServerData(),
     ]);
 
@@ -560,9 +572,9 @@ export default function App() {
     setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
   };
 
-  // 1. Initial one-time hydration from Supabase & local server master data on mount.
-  // Students & Login screen ONLY fetch schedules + questions (+ their own NIS sessions if restored),
-  // avoiding downloading the entire school's exam sessions/violation logs on every student phone.
+  // 1. Initial one-time hydration on mount (Ultra-Low Traffic Mode):
+  // - Schedules & Questions read from versioned `localStorage` cache first (0 Supabase SELECTs on reload/menu switches).
+  // - Students & Login screen NEVER fetch school-wide sessions or violation logs.
   useEffect(() => {
     const initialRole = currentRoleRef.current;
     const restoredStudentNis = currentStudentRef.current?.nis?.trim() || '';
@@ -572,7 +584,7 @@ export default function App() {
       fetchServerData(),
       isSupabaseConfigured
         ? shouldFetchFullSchoolData
-          ? fetchExamResultsWithStatusFromSupabase()
+          ? fetchExamResultsWithStatusFromSupabase({ includeAnswers: initialRole === 'guru' })
           : restoredStudentNis
             ? fetchAllStudentSessionsFromSupabase(restoredStudentNis)
             : Promise.resolve({ sessions: null, error: undefined as string | undefined })
@@ -580,8 +592,12 @@ export default function App() {
       isSupabaseConfigured && shouldFetchFullSchoolData
         ? fetchViolationLogsWithStatusFromSupabase()
         : Promise.resolve({ logs: null, error: undefined as string | undefined }),
-      isSupabaseConfigured ? fetchExamSchedulesFromSupabase() : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
-      isSupabaseConfigured ? fetchQuestionsFromSupabase() : Promise.resolve({ questions: null, error: undefined as string | undefined, tableMissing: false }),
+      isSupabaseConfigured
+        ? fetchExamSchedulesFromSupabase({ forceRefresh: false })
+        : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
+      isSupabaseConfigured
+        ? fetchQuestionsFromSupabase({ forceRefresh: false })
+        : Promise.resolve({ questions: null, error: undefined as string | undefined, tableMissing: false }),
     ]).then(([serverRes, supSessionsRes, supLogsRes, supSchedulesRes, supQuestionsRes]) => {
       let currentStudentsList = studentsRef.current;
       let defaultExam = examsRef.current[0] || INITIAL_EXAMS[0];
@@ -750,16 +766,20 @@ export default function App() {
     });
   }, []);
 
-  // 1b. Supabase Realtime Channel Subscription — STRICTLY OPERATOR DASHBOARD ONLY
-  // Student devices & login screen NEVER open Realtime WebSocket channels (saves ~90% concurrent connections).
-  // Incoming Operator Realtime events are buffered & flushed to UI at most once every 3 seconds (3000 ms throttle)
-  // so 100+ simultaneous student syncs never lag or freeze the Operator browser.
+  // 1b. ULTRA-LOW TRAFFIC MODE — ZERO Supabase Realtime WebSocket Channels anywhere!
+  // - Operator Dashboard: Manual Refresh + lightweight 30-second auto-polling (NO `answers_json`),
+  //   automatically paused whenever the browser tab is hidden/minimized (`document.visibilityState !== 'visible'`).
+  // - Guru Dashboard: One-time load (with `answers_json` for Essay Grading) + manual refresh.
+  // - Student / Login: ZERO background polling and ZERO Realtime channels.
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) {
+      setRealtimeStatus('idle');
+      return;
+    }
 
     if (currentRole === 'guru') {
-      // Guru loads latest data once on view entry without opening persistent WebSocket channels
-      void handleRefreshFromSupabase();
+      setRealtimeStatus('MANUAL');
+      void handleRefreshFromSupabase({ includeAnswers: true });
       return;
     }
 
@@ -768,117 +788,60 @@ export default function App() {
       return;
     }
 
-    void handleRefreshFromSupabase();
+    const OPERATOR_POLL_INTERVAL_MS = 30_000;
+    let cancelled = false;
+    let isFetching = false;
 
-    const OPERATOR_UI_THROTTLE_MS = 3000;
-    const pendingSessionMap = new Map<string, StudentExamSession>();
-    let pendingViolationQueue: ExamViolationLog[] = [];
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastFlushAt = 0;
-
-    const flushRealtimeBuffers = () => {
-      flushTimer = null;
-      lastFlushAt = Date.now();
-      let didUpdate = false;
-
-      if (pendingSessionMap.size > 0) {
-        const batchSessions = Array.from(pendingSessionMap.values());
-        pendingSessionMap.clear();
-        setSessions(prev => {
-          const next = reconcileSessionsWithStudents(
-            studentsRef.current,
-            batchSessions,
-            examsRef.current[0] || INITIAL_EXAMS[0],
-            prev
-          );
-          sessionsRef.current = next;
-          return next;
-        });
-        didUpdate = true;
+    const runOperatorPoll = async () => {
+      if (cancelled || isFetching || isSyncingFromServer.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        setRealtimeStatus('PAUSED');
+        return;
       }
-
-      if (pendingViolationQueue.length > 0) {
-        const batchLogs = pendingViolationQueue;
-        pendingViolationQueue = [];
-        setViolationLogs(prev => {
-          const incomingIds = new Set(batchLogs.map(l => l.id));
-          return [...batchLogs, ...prev.filter(l => !incomingIds.has(l.id))].slice(0, 100);
-        });
-        didUpdate = true;
-      }
-
-      if (didUpdate) {
-        setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
+      isFetching = true;
+      setRealtimeStatus('POLLING_30S');
+      try {
+        await handleRefreshFromSupabase({ includeAnswers: false, forceRefreshSchedules: false });
+      } finally {
+        isFetching = false;
       }
     };
 
-    const scheduleThrottledFlush = () => {
-      if (flushTimer !== null) return;
-      const elapsed = Date.now() - lastFlushAt;
-      const wait = elapsed >= OPERATOR_UI_THROTTLE_MS ? 250 : OPERATOR_UI_THROTTLE_MS - elapsed;
-      flushTimer = setTimeout(flushRealtimeBuffers, wait);
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.visibilityState === 'visible') {
+        setRealtimeStatus('POLLING_30S');
+      } else {
+        setRealtimeStatus('PAUSED');
+      }
     };
 
-    const unsubscribe = subscribeToExamSessionsRealtime({
-      onSessionUpsert: incomingSession => {
-        const key = `${(incomingSession.nis || incomingSession.studentId).trim()}__${incomingSession.examId}`;
-        pendingSessionMap.set(key, incomingSession);
-        scheduleThrottledFlush();
-      },
-      onViolationInsert: newLog => {
-        pendingViolationQueue = [newLog, ...pendingViolationQueue.filter(l => l.id !== newLog.id)];
-        scheduleThrottledFlush();
-      },
-      onStatusChange: status => {
-        setRealtimeStatus(status);
-      },
-    });
+    setRealtimeStatus(
+      typeof document !== 'undefined' && document.visibilityState !== 'visible'
+        ? 'PAUSED'
+        : 'POLLING_30S'
+    );
+    void runOperatorPoll();
 
-    // Operator-only Realtime listeners for Exam Schedules & Questions (disabled for students)
-    let scheduleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsubscribeSchedules = subscribeToExamSchedulesRealtime({
-      onChange: () => {
-        if (scheduleRefreshTimer) return;
-        scheduleRefreshTimer = setTimeout(() => {
-          scheduleRefreshTimer = null;
-          void handleRefreshSchedulesFromSupabase({ silent: true });
-        }, OPERATOR_UI_THROTTLE_MS);
-      },
-    });
+    const pollTimer = setInterval(() => {
+      void runOperatorPoll();
+    }, OPERATOR_POLL_INTERVAL_MS);
 
-    let questionsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsubscribeQuestions = subscribeToQuestionsRealtime({
-      onChange: () => {
-        if (questionsRefreshTimer) return;
-        questionsRefreshTimer = setTimeout(() => {
-          questionsRefreshTimer = null;
-          void fetchQuestionsFromSupabase().then(res => {
-            if (res.questions && res.questions.length > 0) {
-              const merged: QuestionBank = {
-                ...mergeRemoteQuestionsIntoBank(questionBankRef.current, res.questions),
-                weightSchemaVersion: 2
-              };
-              questionBankRef.current = merged;
-              setQuestionBank(merged);
-              saveToStorage(STORAGE_KEYS.QUESTIONS, merged);
-            }
-          });
-        }, OPERATOR_UI_THROTTLE_MS);
-      },
-    });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
-      if (flushTimer) clearTimeout(flushTimer);
-      if (scheduleRefreshTimer) clearTimeout(scheduleRefreshTimer);
-      if (questionsRefreshTimer) clearTimeout(questionsRefreshTimer);
-      unsubscribe();
-      unsubscribeSchedules();
-      unsubscribeQuestions();
+      cancelled = true;
+      clearInterval(pollTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [currentRole]);
 
   // 1d. Offline Submission Queue Auto-Sync (`cbt_pending_submissions`):
-  // Listens to `window` online event AND polls every 5 seconds to automatically deliver queued exam submissions
+  // Listens to `window` online event AND checks every 15 seconds ONLY when queued offline submissions exist (0 requests when queue is empty)
   useEffect(() => {
     if (!isSupabaseConfigured) return;
 
@@ -932,7 +895,7 @@ export default function App() {
     window.addEventListener('online', handleWindowOnline);
     const queuePollInterval = setInterval(() => {
       void runPendingQueueFlush();
-    }, 5000);
+    }, 15000);
 
     // Run once on mount in case student reopened browser after offline submit
     void runPendingQueueFlush();
@@ -944,19 +907,11 @@ export default function App() {
     };
   }, []);
 
-  // 2. Low-frequency Safety-Net Backup Polling (20s for Operator/Guru when Supabase is active; 3s only for local fallback server)
-  // Student devices NEVER run background polling here.
+  // 2. Local fallback server sync ONLY when Supabase is NOT configured (ZERO polling when Supabase is active)
   useEffect(() => {
-    const intervalMs = isSupabaseConfigured ? 20000 : 3000;
+    if (isSupabaseConfigured) return;
     const syncInterval = setInterval(async () => {
       if (isSyncingFromServer.current) return;
-
-      if (isSupabaseConfigured) {
-        if (currentRoleRef.current === 'operator' || currentRoleRef.current === 'guru') {
-          await handleRefreshFromSupabase();
-        }
-        return;
-      }
 
       const verRes = await fetchServerVersion();
       if (
@@ -1052,7 +1007,7 @@ export default function App() {
           setTimeout(() => { isSyncingFromServer.current = false; }, 600);
         }
       }
-    }, intervalMs);
+    }, 3000);
 
     return () => clearInterval(syncInterval);
   }, []);
@@ -1952,15 +1907,19 @@ export default function App() {
           saveToStorage(STORAGE_KEYS.SESSIONS, merged);
           persistStudentAuthState(student, bestExamId, hydratedBest);
 
-          if (!hydratedBest.isLocked) {
+          // Ultra-Low Traffic Mode: do NOT send a Supabase write on plain login when exam hasn't started yet.
+          // Only write immediately if enforcing a forced-logout cooldown penalty on an active exam.
+          if (!hydratedBest.isLocked && Boolean(enforcedCooldownUntil)) {
             const writeRes = await syncSessionProgressWithDetails(hydratedBest);
             if (!writeRes.success && !writeRes.skipped && writeRes.error) {
               triggerSupabaseErrorNotification(
-                `Gagal memperbarui status login di Supabase: ${writeRes.error}`
+                `Gagal memperbarui status sanksi login di Supabase: ${writeRes.error}`
               );
             } else if (writeRes.success) {
               clearSupabaseErrorNotification();
             }
+          } else {
+            clearSupabaseErrorNotification();
           }
         });
       }
@@ -2388,83 +2347,12 @@ export default function App() {
     setSessions(updatedList);
     saveToStorage(STORAGE_KEYS.SESSIONS, updatedList);
     persistStudentAuthState(currentStudent, ex.id, activeSess);
-    syncSingleSession(activeSess).then(syncMetaFromClientPush);
-
-    if (isSupabaseConfigured) {
-      void fetchStudentSessionStatusFromSupabase(currentStudent.nis, ex.id).then(async res => {
-        if (res.error) {
-          triggerSupabaseErrorNotification(`Gagal memeriksa sesi mapel di Supabase: ${res.error}`);
-          const fallbackWrite = await syncSessionProgressWithDetails(activeSess);
-          if (!fallbackWrite.success && !fallbackWrite.skipped && fallbackWrite.error) {
-            triggerSupabaseErrorNotification(`Gagal menyimpan sesi mapel ke Supabase: ${fallbackWrite.error}`);
-          }
-          return;
-        }
-        if (res.found && res.session) {
-          const remote = res.session;
-          const isRemoteDone = isSessionCompleted(remote.status);
-          const hydrated: StudentExamSession = {
-            ...remote,
-            isOnline: !isRemoteDone,
-            deviceSessionId: isRemoteDone ? undefined : deviceSessionId,
-            deviceInfo: clientInfo,
-            lastHeartbeat: Date.now(),
-          };
-          const merged = reconcileSessionsWithStudents(
-            studentsRef.current,
-            [hydrated],
-            examsRef.current[0] || INITIAL_EXAMS[0],
-            sessionsRef.current
-          );
-          sessionsRef.current = merged;
-          setSessions(merged);
-          saveToStorage(STORAGE_KEYS.SESSIONS, merged);
-          persistStudentAuthState(currentStudent, ex.id, hydrated);
-          if (!hydrated.isLocked && !isRemoteDone) {
-            const writeRes = await syncSessionProgressWithDetails(hydrated);
-            if (!writeRes.success && !writeRes.skipped && writeRes.error) {
-              triggerSupabaseErrorNotification(`Gagal menyimpan sesi mapel ke Supabase: ${writeRes.error}`);
-            } else if (writeRes.success) {
-              clearSupabaseErrorNotification();
-            }
-          }
-        } else {
-          const cleanSession: StudentExamSession =
-            activeSess.isLocked || activeSess.violationsCount > 0 || activeSess.status !== 'not_started'
-              ? {
-                  ...activeSess,
-                  status: 'not_started',
-                  isLocked: false,
-                  lockReason: undefined,
-                  violationsCount: 0,
-                  answers: {},
-                  scorePg: 0,
-                  scoreEssay: 0,
-                  finalScore: 0,
-                  isPassed: false,
-                  submittedAt: undefined,
-                  timeRemainingSeconds: ex.durationMinutes * 60,
-                  currentQuestionIndex: 0,
-                }
-              : activeSess;
-          const merged = reconcileSessionsWithStudents(
-            studentsRef.current,
-            [cleanSession],
-            examsRef.current[0] || INITIAL_EXAMS[0],
-            sessionsRef.current
-          );
-          sessionsRef.current = merged;
-          setSessions(merged);
-          saveToStorage(STORAGE_KEYS.SESSIONS, merged);
-          const writeRes = await syncSessionProgressWithDetails(cleanSession);
-          if (!writeRes.success && !writeRes.skipped && writeRes.error) {
-            triggerSupabaseErrorNotification(`Gagal membuat sesi ujian di Supabase: ${writeRes.error}`);
-          } else if (writeRes.success) {
-            clearSupabaseErrorNotification();
-          }
-        }
-      });
+    if (!isSupabaseConfigured) {
+      syncSingleSession(activeSess).then(syncMetaFromClientPush);
     }
+    // Ultra-Low Traffic Mode: student sessions were already loaded once on login;
+    // do NOT fire extra SELECT or UPSERT queries just for clicking an exam card —
+    // the 1st Supabase write occurs when the student actually clicks "Mulai Kerjakan Ujian".
   };
 
   return (
@@ -2608,7 +2496,7 @@ export default function App() {
             onSaveExamSchedule={handleSaveExamSchedule}
             onDeleteExamSchedule={handleDeleteExamSchedule}
             onRefreshSchedulesFromSupabase={async () => {
-              await handleRefreshSchedulesFromSupabase();
+              await handleRefreshSchedulesFromSupabase({ forceRefresh: true });
             }}
             sessions={sessions}
             onUpdateSessions={handleUpdateSessions}
@@ -2625,7 +2513,7 @@ export default function App() {
             lastSyncTime={lastSyncTime}
             violationLogs={violationLogs}
             realtimeStatus={realtimeStatus}
-            onRefreshFromSupabase={handleRefreshFromSupabase}
+            onRefreshFromSupabase={() => handleRefreshFromSupabase({ includeAnswers: false, forceRefreshSchedules: false })}
             supabaseError={supabaseSyncError}
           />
         )}
@@ -2668,7 +2556,7 @@ export default function App() {
             onSupabaseError={triggerSupabaseErrorNotification}
             onSupabaseSuccess={clearSupabaseErrorNotification}
             onRefreshSchedules={async () => {
-              await handleRefreshSchedulesFromSupabase();
+              await handleRefreshSchedulesFromSupabase({ forceRefresh: true });
               if (isSupabaseConfigured && currentStudentRef.current) {
                 const allRes = await fetchAllStudentSessionsFromSupabase(currentStudentRef.current.nis);
                 if (allRes.sessions && allRes.sessions.length > 0) {
