@@ -1,28 +1,24 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  User, 
-  Lock, 
-  KeyRound, 
-  ShieldAlert, 
-  Clock, 
-  CheckCircle2, 
+import {
+  User,
+  Lock,
+  KeyRound,
+  Clock,
   AlertTriangle,
-  GraduationCap,
-  Sparkles,
-  School,
   ArrowRight,
   Copy,
   Check,
-  BookOpen
+  BookOpen,
+  ShieldCheck
 } from 'lucide-react';
 import { UserRole, UserAccount, Student, SchoolSetting, StudentExamSession } from '../../types/cbt';
-import { generateDynamicToken, verifyDynamicToken } from '../../utils/tokenGenerator';
+import { verifyDynamicToken } from '../../utils/tokenGenerator';
 import { getStudentSessionDeviceId } from '../../utils/sessionDevice';
 
 interface LoginModalProps {
   onLoginSuccess: (
-    role: UserRole, 
-    account: UserAccount | null, 
+    role: UserRole,
+    account: UserAccount | null,
     student: Student | null
   ) => void;
   students: Student[];
@@ -46,11 +42,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 }) => {
   const [role, setRole] = useState<UserRole>('siswa');
 
-  // Form states
+  // Form states (always initialized empty — zero pre-filled credentials)
   const [nis, setNis] = useState<string>('');
   const [uniqueCode, setUniqueCode] = useState<string>('');
-  const [usernameOrNip, setUsernameOrNip] = useState<string>('197910132014061002');
-  const [password, setPassword] = useState<string>('guru123');
+  const [usernameOrNip, setUsernameOrNip] = useState<string>('');
+  const [password, setPassword] = useState<string>('');
 
   // Rate Limiting
   const [failedAttempts, setFailedAttempts] = useState<number>(0);
@@ -59,7 +55,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   // Status & error messages
   const [errorMessage, setErrorMessage] = useState<string>('');
-  const [liveTokenInfo, setLiveTokenInfo] = useState(generateDynamicToken());
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
 
   const inAppBrowserName = React.useMemo(() => {
@@ -74,18 +69,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     return null;
   }, []);
 
-  // Auto-fill active dynamic token for demo convenience
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const current = generateDynamicToken();
-      setLiveTokenInfo(current);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // Countdown when rate limit is hit
   useEffect(() => {
-    let interval: NodeJS.Timeout;
+    let interval: ReturnType<typeof setInterval>;
     if (isLockedOut && lockCountdown > 0) {
       interval = setInterval(() => {
         setLockCountdown(prev => {
@@ -101,13 +87,22 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     return () => clearInterval(interval);
   }, [isLockedOut, lockCountdown]);
 
+  const handleSwitchRole = (nextRole: UserRole) => {
+    setRole(nextRole);
+    setErrorMessage('');
+    setUsernameOrNip('');
+    setPassword('');
+    setNis('');
+    setUniqueCode('');
+  };
+
   const handleFailedAttempt = (msg: string) => {
     const nextAttempts = failedAttempts + 1;
     setFailedAttempts(nextAttempts);
     if (nextAttempts >= 5) {
       setIsLockedOut(true);
       setLockCountdown(60);
-      setErrorMessage('Terlalu banyak percobaan gagal. Akun dikunci sementara selama 60 detik (Rate Limiting).');
+      setErrorMessage('Terlalu banyak percobaan gagal. Akses login dikunci sementara selama 60 detik.');
     } else {
       setErrorMessage(`${msg} (Sisa percobaan: ${5 - nextAttempts})`);
     }
@@ -122,11 +117,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       const cleanNis = nis.trim();
       const foundStudent = students.find(s => s.nis.trim() === cleanNis);
       if (!foundStudent) {
-        handleFailedAttempt('NIS tidak terdaftar dalam database peserta ujian!');
+        handleFailedAttempt('NIS tidak terdaftar dalam database peserta ujian.');
         return;
       }
 
-      // Verify dynamic token
+      // Verify dynamic 6-digit token issued by Proctor / Operator
       const tokenResult = verifyDynamicToken(uniqueCode);
       if (!tokenResult.isValid) {
         handleFailedAttempt(tokenResult.message);
@@ -134,9 +129,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       // Concurrent multi-user & anti-false-lock session check bound to student's NIS & deviceSessionId:
-      // Only block if this exact student truly has an active running exam session on a DIFFERENT device.
       const localDeviceSessionId = getStudentSessionDeviceId(foundStudent.nis);
-      const studentActiveOnOtherDevice = sessions.some(s => 
+      const studentActiveOnOtherDevice = sessions.some(s =>
         s.studentId === foundStudent.id &&
         s.isOnline === true &&
         s.status === 'in_progress' &&
@@ -152,32 +146,28 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
-      // Success
       setFailedAttempts(0);
       onLoginSuccess('siswa', null, foundStudent);
-    } 
-    else if (role === 'guru') {
-      const foundTeacher = teachers.find(t => t.usernameOrNip === usernameOrNip.trim());
+    } else if (role === 'guru') {
+      const cleanNip = usernameOrNip.trim();
+      const foundTeacher = teachers.find(t => t.usernameOrNip.trim() === cleanNip);
       if (!foundTeacher) {
-        handleFailedAttempt('NIP guru tidak ditemukan!');
+        handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
-      if (password !== 'guru123' && password !== 'admin') {
-        handleFailedAttempt('Kata sandi guru salah!');
+      const expectedTeacherPassword = foundTeacher.password || 'guru123';
+      if (!password || password !== expectedTeacherPassword) {
+        handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
 
       setFailedAttempts(0);
       onLoginSuccess('guru', foundTeacher, null);
-    } 
-    else if (role === 'operator') {
-      if (usernameOrNip.trim() !== operator.usernameOrNip) {
-        handleFailedAttempt('Username operator salah!');
-        return;
-      }
+    } else if (role === 'operator') {
+      const cleanUsername = usernameOrNip.trim();
       const validOperatorPass = operator.password || 'admin';
-      if (password !== validOperatorPass && password !== 'admin') {
-        handleFailedAttempt('Password operator salah!');
+      if (cleanUsername !== operator.usernameOrNip || !password || password !== validOperatorPass) {
+        handleFailedAttempt('Username atau kata sandi operator tidak valid.');
         return;
       }
 
@@ -186,28 +176,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     }
   };
 
-  const fillQuickDemo = (type: 'siswa' | 'guru' | 'operator') => {
-    setErrorMessage('');
-    if (type === 'siswa') {
-      setRole('siswa');
-      setNis('3132399330');
-      setUniqueCode(liveTokenInfo.token);
-    } else if (type === 'guru') {
-      setRole('guru');
-      setUsernameOrNip('197910132014061002');
-      setPassword('guru123');
-    } else {
-      setRole('operator');
-      setUsernameOrNip('admin');
-      setPassword('admin');
-    }
-  };
-
   return (
     <div className="max-w-md mx-auto my-6 bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
       {/* Top Banner with School Logo */}
       <div className="bg-gradient-to-r from-blue-700 via-blue-800 to-indigo-900 p-6 text-white text-center relative overflow-hidden">
-        {/* Subtle Watermark */}
         <div className="absolute -right-6 -bottom-6 w-32 h-32 opacity-10 pointer-events-none">
           <img
             src={schoolSetting?.logoUrl || '/assets/aistudio/IMG-20261025-WA0001_14b3123f.jpg'}
@@ -217,7 +189,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </div>
 
         <div className="relative z-10">
-          {/* Official School Logo */}
           <div className="mx-auto mb-3 w-20 h-20 rounded-full bg-white p-1.5 shadow-lg flex items-center justify-center border-2 border-white/90 ring-4 ring-blue-400/25">
             <img
               src={schoolSetting?.logoUrl || '/assets/aistudio/IMG-20261025-WA0001_14b3123f.jpg'}
@@ -239,8 +210,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       <div className="grid grid-cols-3 p-1.5 bg-slate-100 border-b border-slate-200 text-xs font-semibold">
         <button
           type="button"
-          onClick={() => { setRole('siswa'); setErrorMessage(''); }}
-          className={`py-2 rounded-lg transition-all ${
+          onClick={() => handleSwitchRole('siswa')}
+          className={`py-2 rounded-lg transition-all cursor-pointer ${
             role === 'siswa' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
@@ -248,8 +219,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => { setRole('guru'); setErrorMessage(''); }}
-          className={`py-2 rounded-lg transition-all ${
+          onClick={() => handleSwitchRole('guru')}
+          className={`py-2 rounded-lg transition-all cursor-pointer ${
             role === 'guru' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
@@ -257,8 +228,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => { setRole('operator'); setErrorMessage(''); }}
-          className={`py-2 rounded-lg transition-all ${
+          onClick={() => handleSwitchRole('operator')}
+          className={`py-2 rounded-lg transition-all cursor-pointer ${
             role === 'operator' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
@@ -277,7 +248,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   Terdeteksi Browser {inAppBrowserName}
                 </p>
                 <p className="text-[11px] text-amber-900/90 leading-relaxed">
-                  Demi kestabilan koneksi realtime, mode layar penuh, dan penyimpanan jawaban, buka halaman ujian ini melalui <strong>Google Chrome</strong> atau <strong>Safari</strong> (ketuk menu <strong>⋮</strong> atau ikon bagikan lalu pilih <em>Buka di Browser</em>).
+                  Demi kestabilan mode layar penuh dan penyimpanan jawaban, buka halaman ujian ini melalui <strong>Google Chrome</strong> atau <strong>Safari</strong> (ketuk menu <strong>⋮</strong> atau ikon bagikan lalu pilih <em>Buka di Browser</em>).
                 </p>
               </div>
             </div>
@@ -298,6 +269,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             </button>
           </div>
         )}
+
         {errorMessage && (
           <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-start gap-2.5 text-xs text-rose-700 leading-relaxed">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
@@ -308,11 +280,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         {isLockedOut && (
           <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-center gap-2.5 text-xs text-amber-800">
             <Clock className="w-4 h-4 text-amber-600 animate-spin" />
-            <span>Terkunci karena rate limiting. Coba lagi dalam <strong>{lockCountdown} detik</strong>.</span>
+            <span>Akses login dikunci sementara. Coba lagi dalam <strong>{lockCountdown} detik</strong>.</span>
           </div>
         )}
 
-        <form onSubmit={handleLoginSubmit} className="space-y-4">
+        <form onSubmit={handleLoginSubmit} className="space-y-4" autoComplete="off">
           {role === 'siswa' && (
             <>
               <div>
@@ -328,45 +300,31 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     required
                     value={nis}
                     onChange={e => setNis(e.target.value.replace(/[^0-9]/g, ''))}
-                    placeholder="Contoh: 3132399330"
+                    placeholder="Masukkan NIS peserta ujian"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1">NIS terdaftar database: 3132399330 (Ahmad Habibi), 3134562253 (Abdurahman), 3136278531 (Abdurahim), dll. (92 Siswa)</p>
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Kode Unik (6 Digit)
-                  </label>
-                  <span className="text-[11px] text-blue-600 flex items-center gap-1 font-mono">
-                    <Clock className="w-3 h-3" />
-                    Reset: {liveTokenInfo.expiresInSeconds}s
-                  </span>
-                </div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Token Ujian (6 Digit)
+                </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
                   <input
                     type="text"
                     required
                     maxLength={6}
+                    autoComplete="one-time-code"
                     value={uniqueCode}
-                    onChange={e => setUniqueCode(e.target.value.toUpperCase())}
-                    placeholder="Kode dari Pengawas"
-                    className="w-full pl-9 pr-24 py-2 text-sm font-mono tracking-widest uppercase border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
+                    onChange={e => setUniqueCode(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())}
+                    placeholder="Masukkan token dari pengawas"
+                    className="w-full pl-9 pr-3 py-2 text-sm font-mono tracking-widest uppercase border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setUniqueCode(liveTokenInfo.token)}
-                    className="absolute right-1.5 top-1.5 px-2 py-1 text-[11px] font-sans font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition-colors"
-                    title="Gunakan kode aktif sekarang"
-                  >
-                    Pakai: {liveTokenInfo.token}
-                  </button>
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Dibuat otomatis di server setiap 5 menit. Minta kepada guru pengawas di ruang ujian.
+                  Token diperbarui berkala setiap 5 menit. Mintalah kode token aktif kepada pengawas ruang ujian.
                 </p>
               </div>
             </>
@@ -383,13 +341,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <input
                     type="text"
                     required
+                    autoComplete="username"
                     value={usernameOrNip}
                     onChange={e => setUsernameOrNip(e.target.value)}
-                    placeholder="Contoh: 197910132014061002"
+                    placeholder="Masukkan NIP Guru"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1">NIP terdaftar: 197910132014061002 (Ahmad Fathoni, S.Pd.I), 198502082009032008 (Dwi Setyarini, S.Pd.), dll. (9 Guru)</p>
               </div>
 
               <div>
@@ -401,13 +359,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <input
                     type="password"
                     required
+                    autoComplete="current-password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
-                    placeholder="Kata sandi dari operator"
+                    placeholder="Masukkan kata sandi guru"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1">Default seeder: <code>guru123</code></p>
               </div>
             </>
           )}
@@ -423,9 +381,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <input
                     type="text"
                     required
+                    autoComplete="username"
                     value={usernameOrNip}
                     onChange={e => setUsernameOrNip(e.target.value)}
-                    placeholder="admin"
+                    placeholder="Masukkan username operator"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
@@ -440,15 +399,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <input
                     type="password"
                     required
+                    autoComplete="current-password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
-                    placeholder="admin"
+                    placeholder="Masukkan kata sandi operator"
                     className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
-                <p className="text-[11px] text-amber-700 mt-1 bg-amber-50 p-2 rounded border border-amber-200">
-                  Akun awal: username <strong>admin</strong>, password <strong>admin</strong>. Sistem akan mewajibkan penggantian kata sandi pada login pertama.
-                </p>
               </div>
             </>
           )}
@@ -463,41 +420,20 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           </button>
         </form>
 
-        {/* Quick Testing Helper */}
-        <div className="mt-6 pt-4 border-t border-slate-100">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 mb-2">
-            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            <span>Pintasan Masuk Cepat (Akun Uji Coba):</span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => fillQuickDemo('siswa')}
-              className="text-[11px] py-1.5 px-2 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded text-center transition-colors font-medium cursor-pointer"
-            >
-              Siswa (Ahmad Habibi)
-            </button>
-            <button
-              type="button"
-              onClick={() => fillQuickDemo('guru')}
-              className="text-[11px] py-1.5 px-2 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded text-center transition-colors font-medium cursor-pointer"
-            >
-              Guru (Ahmad Fathoni, S.Pd.I)
-            </button>
-            <button
-              type="button"
-              onClick={() => fillQuickDemo('operator')}
-              className="text-[11px] py-1.5 px-2 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded text-center transition-colors font-medium cursor-pointer"
-            >
-              Operator (Admin)
-            </button>
+        {/* Official Security Notice & Exam SOP Link (NO quick login or sample accounts) */}
+        <div className="mt-6 pt-4 border-t border-slate-100 space-y-3">
+          <div className="flex items-start gap-2 text-[11px] text-slate-500 leading-relaxed">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <span>
+              Akses aplikasi dilindungi autentikasi peran resmi. Hubungi Pengawas Ruang atau Operator CBT jika mengalami kendala akun.
+            </span>
           </div>
 
           {onOpenGuide && (
             <button
               type="button"
               onClick={onOpenGuide}
-              className="mt-3 w-full py-2.5 px-3 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full py-2.5 px-3 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>Baca Panduan &amp; SOP Tata Cara Ujian CBT</span>

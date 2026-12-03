@@ -78,12 +78,13 @@ export interface SubmitExamResult {
 }
 
 export const PENDING_SUBMISSIONS_STORAGE_KEY = 'cbt_pending_submissions';
+export const PENDING_SYNC_OPS_STORAGE_KEY = 'cbt_pending_sync_ops_v1';
 
 export const FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON =
   'Terkunci & Dikumpulkan Otomatis (3x Pelanggaran Floating Window)';
 
 export const FRIENDLY_OFFLINE_SUBMIT_MESSAGE =
-  "Koneksi internet terputus. Jawaban Anda sudah aman tersimpan di HP ini. Aktifkan kembali internet/Wi-Fi lalu tekan 'Coba Kirim Lagi', atau sistem akan mengirimnya otomatis begitu sinyal kembali.";
+  'Jawaban Anda sudah tersimpan aman di perangkat ini. Sistem akan mengirimnya otomatis ke server di latar belakang setiap 15 detik.';
 
 export interface PendingSubmissionRecord {
   id: string;
@@ -97,10 +98,23 @@ export interface PendingSubmissionRecord {
   lastError?: string;
 }
 
+export interface PendingSyncOpRecord {
+  id: string;
+  kind: 'session_upsert' | 'violation_log';
+  nis?: string;
+  examId?: string;
+  payload: Partial<SupabaseExamSessionRow> | SupabaseViolationLogRow;
+  queuedAt: number;
+  attempts: number;
+  lastError?: string;
+}
+
 export interface SessionActionResult {
   success: boolean;
   session: StudentExamSession;
   error?: string;
+  queuedOffline?: boolean;
+  isNetworkError?: boolean;
 }
 
 export interface SyncSessionResult {
@@ -108,6 +122,8 @@ export interface SyncSessionResult {
   session?: StudentExamSession;
   error?: string;
   skipped?: boolean;
+  queuedOffline?: boolean;
+  isNetworkError?: boolean;
 }
 
 export interface FetchExamResultsWithStatus {
@@ -408,7 +424,7 @@ function formatSupabaseError(err: {
   return extras ? `${base} (${extras})` : base;
 }
 
-function isNetworkFailureError(err: unknown): boolean {
+export function isNetworkFailureError(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return true;
   }
@@ -454,6 +470,9 @@ function isNetworkFailureError(err: unknown): boolean {
     lower.includes('bad gateway') ||
     lower.includes('gateway timeout') ||
     lower.includes('connection pool') ||
+    lower.includes('conns unavailable') ||
+    lower.includes('exceeding usage') ||
+    lower.includes('quota') ||
     lower.includes('429') ||
     lower.includes('503')
   );
@@ -464,14 +483,12 @@ function waitMs(ms: number): Promise<void> {
 }
 
 /**
- * Wraps any Supabase read/write call with automatic retry + random jitter
- * for transient network/rate-limit errors (`Load failed`, `Failed to fetch`,
- * `NetworkError`, HTTP `429` / `503`).
- * Delay formula: `(attempt * 1500) + Math.random() * 1000` ms.
+ * Wraps Supabase calls with bounded jittered retry (default max 1 retry so 429/503 spikes are never amplified).
+ * Failed student writes fall back to the 15-second Silent Background Queue instead of hammering Supabase.
  */
 export async function withNetworkRetry<T>(
   fn: () => Promise<T>,
-  maxRetries = 4
+  maxRetries = 1
 ): Promise<T> {
   let attempt = 0;
   let lastResult: T | undefined;
@@ -696,7 +713,7 @@ async function upsertCompactSubmitRow(
     return res;
   };
 
-  return options.useRetry ? withNetworkRetry(runOnce, 4) : runOnce();
+  return options.useRetry ? withNetworkRetry(runOnce, 1) : runOnce();
 }
 
 /**
@@ -732,7 +749,7 @@ function getSessionSelectColumns(includeAnswers: boolean): string {
 const SCHEDULES_CACHE_STORAGE_KEY = 'cbt_supabase_cache_schedules_v1';
 const QUESTIONS_CACHE_STORAGE_KEY = 'cbt_supabase_cache_questions_v1';
 const CACHE_SCHEMA_VERSION = 2;
-const DEFAULT_STATIC_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const DEFAULT_STATIC_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours (persists across full exam day)
 
 interface TimestampedCachePayload<T> {
   version: number;
@@ -797,7 +814,10 @@ export function invalidateQuestionsCache(): void {
  * omits `.select()` response echo to eliminate unnecessary egress,
  * and wraps in automatic jittered retry for transient network / 429 / 503 errors.
  */
-async function upsertSessionRow(row: SupabaseExamSessionRow): Promise<{
+async function upsertSessionRow(
+  row: SupabaseExamSessionRow,
+  options: { useRetry?: boolean } = { useRetry: true }
+): Promise<{
   data: SupabaseExamSessionRow | null;
   error: { message?: string; details?: string | null; hint?: string | null; code?: string } | null;
 }> {
@@ -813,7 +833,7 @@ async function upsertSessionRow(row: SupabaseExamSessionRow): Promise<{
   }
 
   const client = supabase;
-  const res = await withNetworkRetry(async () => {
+  const runOnce = async () => {
     let payload: Partial<SupabaseExamSessionRow> = row;
     if (floatingWindowColumnUnavailable) {
       const { floating_window_count: _ignored, ...stripped } = payload;
@@ -847,8 +867,9 @@ async function upsertSessionRow(row: SupabaseExamSessionRow): Promise<{
     }
 
     return upsertRes;
-  }, 4);
+  };
 
+  const res = options.useRetry ? await withNetworkRetry(runOnce, 1) : await runOnce();
   return { data: null, error: res.error };
 }
 
@@ -943,7 +964,176 @@ export function removePendingSubmission(nis: string, examId: string): void {
   }
 }
 
+export function getPendingSyncOps(): PendingSyncOpRecord[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(PENDING_SYNC_OPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PendingSyncOpRecord =>
+        Boolean(item && typeof item === 'object' && item.id && item.kind && item.payload)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function savePendingSyncOpsList(list: PendingSyncOpRecord[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (list.length === 0) {
+      window.localStorage.removeItem(PENDING_SYNC_OPS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(PENDING_SYNC_OPS_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch (err) {
+    console.warn('[CBT Silent Queue] Failed writing pending sync ops:', err);
+  }
+}
+
+export function enqueuePendingSessionUpsert(
+  payload: Partial<SupabaseExamSessionRow>,
+  nis: string,
+  examId: string,
+  lastError?: string
+): void {
+  const cleanNis = (nis || '').trim();
+  const cleanExamId = (examId || '').trim();
+  if (!cleanNis || !cleanExamId) return;
+  // Never queue a non-final upsert if a final submission is already queued for the same exam
+  if (getPendingSubmissionForExam(cleanNis, cleanExamId)) return;
+
+  const detId = buildDeterministicSessionId(cleanNis, cleanExamId);
+  const opId = `sess_op_${detId}`;
+  const existing = getPendingSyncOps();
+  const prev = existing.find(item => item.id === opId);
+  const record: PendingSyncOpRecord = {
+    id: opId,
+    kind: 'session_upsert',
+    nis: cleanNis,
+    examId: cleanExamId,
+    payload,
+    queuedAt: prev?.queuedAt || Date.now(),
+    attempts: (prev?.attempts || 0) + 1,
+    lastError,
+  };
+  savePendingSyncOpsList([...existing.filter(item => item.id !== opId), record]);
+}
+
+export function removePendingSessionUpsert(nis: string, examId: string): void {
+  const cleanNis = (nis || '').trim();
+  const cleanExamId = (examId || '').trim();
+  if (!cleanNis || !cleanExamId) return;
+  const opId = `sess_op_${buildDeterministicSessionId(cleanNis, cleanExamId)}`;
+  const existing = getPendingSyncOps();
+  const next = existing.filter(item => item.id !== opId);
+  if (next.length !== existing.length) {
+    savePendingSyncOpsList(next);
+  }
+}
+
+export function enqueuePendingViolationLog(
+  logRow: SupabaseViolationLogRow,
+  lastError?: string
+): void {
+  if (!logRow?.id) return;
+  const existing = getPendingSyncOps();
+  if (existing.some(item => item.id === logRow.id)) return;
+  // Keep at most 40 queued violation logs locally to protect localStorage quota
+  const trimmed = existing.length >= 60 ? existing.slice(-59) : existing;
+  const record: PendingSyncOpRecord = {
+    id: logRow.id,
+    kind: 'violation_log',
+    nis: logRow.nis,
+    examId: logRow.exam_id,
+    payload: logRow,
+    queuedAt: Date.now(),
+    attempts: 1,
+    lastError,
+  };
+  savePendingSyncOpsList([...trimmed, record]);
+}
+
+export function getPendingSyncOpsCount(): number {
+  return getPendingSyncOps().length;
+}
+
+export function hasAnyPendingBackgroundQueue(): boolean {
+  return getPendingSubmissions().length > 0 || getPendingSyncOps().length > 0;
+}
+
 let isFlushingPendingSubmissions = false;
+let isFlushingPendingOps = false;
+
+export async function flushPendingSyncOpsToSupabase(): Promise<{
+  syncedCount: number;
+  remainingCount: number;
+}> {
+  const allOps = getPendingSyncOps();
+  if (allOps.length === 0) {
+    return { syncedCount: 0, remainingCount: 0 };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return { syncedCount: 0, remainingCount: allOps.length };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { syncedCount: 0, remainingCount: allOps.length };
+  }
+  if (isFlushingPendingOps) {
+    return { syncedCount: 0, remainingCount: allOps.length };
+  }
+
+  isFlushingPendingOps = true;
+  let syncedCount = 0;
+
+  try {
+    const client = supabase;
+    const remaining: PendingSyncOpRecord[] = [];
+    for (const op of allOps) {
+      // Drop stale progress upserts if final submission is already queued for that exam
+      if (op.kind === 'session_upsert' && op.nis && op.examId && getPendingSubmissionForExam(op.nis, op.examId)) {
+        continue;
+      }
+      try {
+        if (op.kind === 'session_upsert') {
+          const freshPayload: Partial<SupabaseExamSessionRow> = {
+            ...(op.payload as Partial<SupabaseExamSessionRow>),
+            updated_at: new Date().toISOString(),
+          };
+          const { error } = await upsertCompactSubmitRow(freshPayload, { useRetry: false });
+          if (!error) {
+            syncedCount += 1;
+          } else {
+            remaining.push({ ...op, attempts: op.attempts + 1, lastError: formatSupabaseError(error) });
+          }
+        } else if (op.kind === 'violation_log') {
+          const { error } = await client
+            .from('cbt_violation_logs')
+            .insert(op.payload as SupabaseViolationLogRow);
+          if (!error || error.code === '23505') {
+            // Treat duplicate key as already delivered
+            syncedCount += 1;
+          } else {
+            remaining.push({ ...op, attempts: op.attempts + 1, lastError: formatSupabaseError(error) });
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        remaining.push({ ...op, attempts: op.attempts + 1, lastError: msg });
+      }
+    }
+    savePendingSyncOpsList(remaining);
+  } finally {
+    isFlushingPendingOps = false;
+  }
+
+  return {
+    syncedCount,
+    remainingCount: getPendingSyncOps().length,
+  };
+}
 
 export async function flushPendingSubmissionsToSupabase(options?: {
   filterNis?: string;
@@ -984,9 +1174,11 @@ export async function flushPendingSubmissionsToSupabase(options?: {
           ...item.payload,
           updated_at: new Date().toISOString(),
         };
-        const { error } = await upsertCompactSubmitRow(freshPayload);
+        // Single attempt per 15-second tick (useRetry: false) so background flush never causes retry storms
+        const { error } = await upsertCompactSubmitRow(freshPayload, { useRetry: false });
         if (!error) {
           removePendingSubmission(item.nis, item.examId);
+          removePendingSessionUpsert(item.nis, item.examId);
           syncedSessions.push(item.session);
         } else {
           const msg = formatSupabaseError(error);
@@ -1008,6 +1200,34 @@ export async function flushPendingSubmissionsToSupabase(options?: {
     syncedSessions,
     remainingCount: getPendingSubmissions().length,
     errors,
+  };
+}
+
+/**
+ * Unified 15-second Silent Background Queue Worker:
+ * Flushes queued final submissions (`cbt_pending_submissions`) AND queued progress/start/violation ops
+ * (`cbt_pending_sync_ops_v1`) silently without blocking or showing errors to students.
+ */
+export async function flushAllPendingBackgroundQueues(options?: {
+  filterNis?: string;
+  filterExamId?: string;
+}): Promise<{
+  syncedSessions: StudentExamSession[];
+  syncedOpsCount: number;
+  remainingSubmissionsCount: number;
+  remainingOpsCount: number;
+  errors: string[];
+}> {
+  const [subRes, opsRes] = await Promise.all([
+    flushPendingSubmissionsToSupabase(options),
+    flushPendingSyncOpsToSupabase(),
+  ]);
+  return {
+    syncedSessions: subRes.syncedSessions,
+    syncedOpsCount: opsRes.syncedCount,
+    remainingSubmissionsCount: subRes.remainingCount,
+    remainingOpsCount: opsRes.remainingCount,
+    errors: subRes.errors,
   };
 }
 
@@ -1092,7 +1312,8 @@ export async function submitExamToSupabase(params: {
   }
 
   const compactRow = buildCompactSubmitRow(completedSession, questions.length);
-  const MAX_ATTEMPTS = 4;
+  // Max 2 quick attempts before silently delegating to the 15-second background queue (prevents 429 retry storms)
+  const MAX_ATTEMPTS = 2;
   let lastRawError = '';
   let lastWasNetworkError = false;
 
@@ -1101,8 +1322,8 @@ export async function submitExamToSupabase(params: {
       attempt,
       MAX_ATTEMPTS,
       attempt === 1
-        ? 'Mengirim lembar jawaban ke server... (Percobaan 1/4)'
-        : `Menghubungkan ke server... (Percobaan ${attempt}/${MAX_ATTEMPTS})`
+        ? 'Mengirim lembar jawaban ke server...'
+        : 'Server sedang padat, mencoba mengirim ulang...'
     );
 
     try {
@@ -1116,6 +1337,7 @@ export async function submitExamToSupabase(params: {
 
       if (!error) {
         removePendingSubmission(completedSession.nis, completedSession.examId);
+        removePendingSessionUpsert(completedSession.nis, completedSession.examId);
         return {
           success: true,
           session: completedSession,
@@ -1128,15 +1350,17 @@ export async function submitExamToSupabase(params: {
       lastRawError = formatSupabaseError(error);
 
       if (!lastWasNetworkError) {
-        // Real database/SQL/RLS error: do not mask or retry blindly; surface exact message
-        console.error('[Supabase] submitExam database error:', error);
+        // Queue anyway as safety net instead of losing student answers
+        console.warn('[Supabase] submitExam non-network error (queued safely):', lastRawError);
+        enqueuePendingSubmission(completedSession, compactRow, questions.length, lastRawError);
+        removePendingSessionUpsert(completedSession.nis, completedSession.examId);
         return {
           success: false,
           session: completedSession,
           source: 'supabase',
-          error: lastRawError,
-          isNetworkError: false,
-          queuedOffline: false,
+          error: FRIENDLY_OFFLINE_SUBMIT_MESSAGE,
+          isNetworkError: true,
+          queuedOffline: true,
           attemptsUsed: attempt,
         };
       }
@@ -1145,34 +1369,31 @@ export async function submitExamToSupabase(params: {
       lastRawError = err instanceof Error ? err.message : String(err);
 
       if (!lastWasNetworkError) {
-        console.error('[Supabase] submitExam unexpected error:', err);
+        console.warn('[Supabase] submitExam unexpected error (queued safely):', lastRawError);
+        enqueuePendingSubmission(completedSession, compactRow, questions.length, lastRawError);
+        removePendingSessionUpsert(completedSession.nis, completedSession.examId);
         return {
           success: false,
           session: completedSession,
           source: 'supabase',
-          error: lastRawError,
-          isNetworkError: false,
-          queuedOffline: false,
+          error: FRIENDLY_OFFLINE_SUBMIT_MESSAGE,
+          isNetworkError: true,
+          queuedOffline: true,
           attemptsUsed: attempt,
         };
       }
     }
 
-    // Transient network/rate-limit error -> jittered backoff `(attempt * 1500) + Math.random() * 1000` ms
     if (attempt < MAX_ATTEMPTS) {
-      const delay = Math.round(attempt * 1500 + Math.random() * 1000);
-      onRetryStatus?.(
-        attempt + 1,
-        MAX_ATTEMPTS,
-        `Koneksi sibuk/terganggu, mencoba ulang dalam ${Math.max(1, Math.round(delay / 1000))} detik... (Percobaan ${attempt + 1}/${MAX_ATTEMPTS})`
-      );
+      const delay = Math.round(1500 + Math.random() * 1000);
       await waitMs(delay);
     }
   }
 
-  // All 4 attempts failed due to network interruption -> save safely to offline queue (`cbt_pending_submissions`)
+  // Silently queue in localStorage (`cbt_pending_submissions`); 15-second background worker will deliver it
   enqueuePendingSubmission(completedSession, compactRow, questions.length, lastRawError);
-  console.warn('[Supabase] submitExam queued offline after 4 network attempts:', lastRawError);
+  removePendingSessionUpsert(completedSession.nis, completedSession.examId);
+  console.warn('[Supabase] submitExam queued silently for 15s background retry:', lastRawError);
 
   return {
     success: false,
@@ -1254,71 +1475,75 @@ export async function recordViolationToSupabase(params: {
   };
 
   if (isSupabaseConfigured && supabase) {
+    const row = mapSessionToSupabaseRow(updatedSession, totalQuestions);
+    const logRow: SupabaseViolationLogRow = {
+      id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      session_id: row.id,
+      student_id: session.studentId,
+      student_name: session.studentName,
+      nis: session.nis,
+      class_name: session.className,
+      exam_id: session.examId,
+      exam_title: session.examTitle,
+      violation_type: violationType,
+      description: details,
+      violation_number: isFloatingWindow ? nextFloatingCount : nextCount,
+      action_taken: isFloatingAutoSubmit
+        ? 'AUTO_SUBMIT_FLOATING_WINDOW_3/3'
+        : isFloatingWindow
+          ? `FLOATING_WARNING_${nextFloatingCount}/3`
+          : isNowLocked
+            ? `AUTO_LOCK_${nextCount}/${maxViolations}`
+            : `WARNING_${nextCount}/${maxViolations}`,
+      created_at: nowIso,
+    };
+
     try {
-      const row = mapSessionToSupabaseRow(updatedSession, totalQuestions);
       let data: unknown = null;
       let error: { message?: string; details?: string | null; hint?: string | null; code?: string } | null = null;
 
       if (!skipSessionUpsert) {
-        const res = await upsertSessionRow(row);
+        const res = await upsertSessionRow(row, { useRetry: false });
         data = res.data;
         error = res.error;
       }
 
-      const logRow: SupabaseViolationLogRow = {
-        id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        session_id: row.id,
-        student_id: session.studentId,
-        student_name: session.studentName,
-        nis: session.nis,
-        class_name: session.className,
-        exam_id: session.examId,
-        exam_title: session.examTitle,
-        violation_type: violationType,
-        description: details,
-        violation_number: isFloatingWindow ? nextFloatingCount : nextCount,
-        action_taken: isFloatingAutoSubmit
-          ? 'AUTO_SUBMIT_FLOATING_WINDOW_3/3'
-          : isFloatingWindow
-            ? `FLOATING_WARNING_${nextFloatingCount}/3`
-            : isNowLocked
-              ? `AUTO_LOCK_${nextCount}/${maxViolations}`
-              : `WARNING_${nextCount}/${maxViolations}`,
-        created_at: nowIso,
-      };
+      const { error: logErr } = await supabase.from('cbt_violation_logs').insert(logRow);
 
-      const { error: logErr } = await withNetworkRetry(
-        async () => supabase!.from('cbt_violation_logs').insert(logRow),
-        4
-      );
-      if (logErr) {
-        console.warn('[Supabase] Violation log insert warning:', formatSupabaseError(logErr));
-      }
-
-      if (error) {
+      let queuedOffline = false;
+      if (error && !skipSessionUpsert) {
         const exactError = formatSupabaseError(error);
-        console.error('[Supabase] Violation session update failed:', exactError);
-        return { success: false, session: updatedSession, error: exactError };
+        console.warn('[Supabase] Violation session update queued silently:', exactError);
+        enqueuePendingSessionUpsert(row, updatedSession.nis, updatedSession.examId, exactError);
+        queuedOffline = true;
+      }
+      if (logErr) {
+        const exactLogErr = formatSupabaseError(logErr);
+        console.warn('[Supabase] Violation log insert queued silently:', exactLogErr);
+        enqueuePendingViolationLog(logRow, exactLogErr);
+        queuedOffline = true;
       }
 
       const confirmed = data ? mapSupabaseRowToSession(data as SupabaseExamSessionRow) : updatedSession;
-      if (!skipSessionUpsert) {
-        syncSingleSession(confirmed).catch(() => false);
-      }
-
-      if (logErr) {
-        return {
-          success: false,
-          session: confirmed,
-          error: `Sesi tersimpan, namun log pelanggaran gagal disimpan: ${formatSupabaseError(logErr)}`,
-        };
-      }
-
-      return { success: true, session: confirmed };
+      return {
+        success: true,
+        session: confirmed,
+        queuedOffline,
+        isNetworkError: queuedOffline,
+      };
     } catch (err) {
       const exactError = err instanceof Error ? err.message : String(err);
-      console.error('[Supabase] Violation network error:', exactError);
-      return { success: false, session: updatedSession, error: exactError };
+      console.warn('[Supabase] Violation network error queued silently:', exactError);
+      if (!skipSessionUpsert) {
+        enqueuePendingSessionUpsert(row, updatedSession.nis, updatedSession.examId, exactError);
+      }
+      enqueuePendingViolationLog(logRow, exactError);
+      return {
+        success: true,
+        session: updatedSession,
+        queuedOffline: true,
+        isNetworkError: true,
+      };
     }
   }
 
@@ -1797,23 +2022,24 @@ export async function recordCooldownEscapeToSupabase(params: {
   };
 
   if (isSupabaseConfigured && supabase) {
+    const row = mapSessionToSupabaseRow(escalatedSession, questions.length);
     try {
-      const row = mapSessionToSupabaseRow(escalatedSession, questions.length);
-      const { data, error } = await upsertSessionRow(row);
+      const { data, error } = await upsertSessionRow(row, { useRetry: false });
       if (error) {
+        const msg = formatSupabaseError(error);
+        enqueuePendingSessionUpsert(row, escalatedSession.nis, escalatedSession.examId, msg);
+        console.warn('[Supabase] Cooldown escalation queued silently:', msg);
         return {
-          success: false,
+          success: true,
           session: escalatedSession,
           autoSubmitted: false,
           reLocked: false,
           penaltyMinutes: 7,
-          error: formatSupabaseError(error),
         };
       }
       const confirmed = data
         ? mapSupabaseRowToSession(data as SupabaseExamSessionRow)
         : escalatedSession;
-      syncSingleSession(confirmed).catch(() => false);
       return {
         success: true,
         session: confirmed,
@@ -1822,13 +2048,15 @@ export async function recordCooldownEscapeToSupabase(params: {
         penaltyMinutes: 7,
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      enqueuePendingSessionUpsert(row, escalatedSession.nis, escalatedSession.examId, msg);
+      console.warn('[Supabase] Cooldown escalation network error queued silently:', msg);
       return {
-        success: false,
+        success: true,
         session: escalatedSession,
         autoSubmitted: false,
         reLocked: false,
         penaltyMinutes: 7,
-        error: err instanceof Error ? err.message : String(err),
       };
     }
   }
@@ -1844,8 +2072,9 @@ export async function recordCooldownEscapeToSupabase(params: {
 }
 
 /**
- * 4A. ULTRA-LIGHTWEIGHT PERIODIC PROGRESS SYNC (60s + Random Jitter on Student Devices)
- * Sends ONLY changed/essential progress columns without `.select()` echo and auto-retries on Load failed / 429 / 503.
+ * 4A. ULTRA-LIGHTWEIGHT PERIODIC PROGRESS SYNC (4-Minute + 0–30s Random Jitter on Student Devices)
+ * Sends ONLY changed/essential progress columns without `.select()` echo.
+ * On network / 429 / 503 failure, enqueues silently for 15-second background retry (ZERO red errors to students).
  */
 export async function syncLightweightStudentProgressToSupabase(
   session: StudentExamSession,
@@ -1858,30 +2087,46 @@ export async function syncLightweightStudentProgressToSupabase(
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
     };
   }
+  const compactRow = buildLightweightProgressRow(
+    {
+      ...session,
+      updatedAt: new Date().toISOString(),
+    },
+    totalQuestions
+  );
   try {
-    const compactRow = buildLightweightProgressRow(
-      {
-        ...session,
-        updatedAt: new Date().toISOString(),
-      },
-      totalQuestions
-    );
-    const { error } = await upsertCompactSubmitRow(compactRow, { useRetry: true });
+    const { error } = await upsertCompactSubmitRow(compactRow, { useRetry: false });
     if (error) {
       const exactMessage = formatSupabaseError(error);
-      console.warn('[Supabase] Lightweight progress sync error:', exactMessage);
-      return { success: false, error: exactMessage };
+      console.warn('[Supabase] Lightweight progress sync queued silently:', exactMessage);
+      enqueuePendingSessionUpsert(compactRow, session.nis, session.examId, exactMessage);
+      return {
+        success: false,
+        session,
+        queuedOffline: true,
+        isNetworkError: isNetworkFailureError(error),
+        error: exactMessage,
+      };
     }
+    removePendingSessionUpsert(session.nis, session.examId);
     return { success: true, session };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
-    console.warn('[Supabase] Lightweight progress network error:', exactMessage);
-    return { success: false, error: exactMessage };
+    console.warn('[Supabase] Lightweight progress network error queued silently:', exactMessage);
+    enqueuePendingSessionUpsert(compactRow, session.nis, session.examId, exactMessage);
+    return {
+      success: false,
+      session,
+      queuedOffline: true,
+      isNetworkError: true,
+      error: exactMessage,
+    };
   }
 }
 
 /**
- * 4B. FULL SESSION SYNC (Used ONLY at crucial moments: Start Exam, Login hydration, Admin action)
+ * 4B. FULL SESSION SYNC (Used ONLY at crucial moments: Start Exam, Admin action)
+ * On network / 429 / 503 failure, enqueues silently into the 15-second background queue.
  */
 export async function syncSessionProgressWithDetails(
   session: StudentExamSession,
@@ -1894,28 +2139,43 @@ export async function syncSessionProgressWithDetails(
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
     };
   }
+  const row = mapSessionToSupabaseRow(
+    {
+      ...session,
+      updatedAt: new Date().toISOString(),
+    },
+    totalQuestions
+  );
   try {
-    const row = mapSessionToSupabaseRow(
-      {
-        ...session,
-        updatedAt: new Date().toISOString(),
-      },
-      totalQuestions
-    );
-    const { data, error } = await upsertSessionRow(row);
+    const { data, error } = await upsertSessionRow(row, { useRetry: false });
     if (error) {
       const exactMessage = formatSupabaseError(error);
-      console.warn('[Supabase] Session progress upsert error:', exactMessage);
-      return { success: false, error: exactMessage };
+      console.warn('[Supabase] Session progress upsert queued silently:', exactMessage);
+      enqueuePendingSessionUpsert(row, session.nis, session.examId, exactMessage);
+      return {
+        success: false,
+        session,
+        queuedOffline: true,
+        isNetworkError: isNetworkFailureError(error),
+        error: exactMessage,
+      };
     }
+    removePendingSessionUpsert(session.nis, session.examId);
     return {
       success: true,
       session: data ? mapSupabaseRowToSession(data as SupabaseExamSessionRow) : session,
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
-    console.warn('[Supabase] Network error syncing session:', exactMessage);
-    return { success: false, error: exactMessage };
+    console.warn('[Supabase] Network error syncing session queued silently:', exactMessage);
+    enqueuePendingSessionUpsert(row, session.nis, session.examId, exactMessage);
+    return {
+      success: false,
+      session,
+      queuedOffline: true,
+      isNetworkError: true,
+      error: exactMessage,
+    };
   }
 }
 
@@ -2080,7 +2340,7 @@ export async function fetchStudentSessionStatusFromSupabase(
       };
     };
 
-    const { data, error } = await withNetworkRetry(runSelectByNis, 4);
+    const { data, error } = await withNetworkRetry(runSelectByNis, 1);
 
     if (error) {
       console.warn('[Supabase] fetchStudentSessionStatus failed:', error.message);
@@ -2125,7 +2385,7 @@ export async function fetchStudentSessionStatusFromSupabase(
         data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
         error: firstRes.error,
       };
-    }, 4);
+    }, 1);
 
     if (byId.error) {
       return { found: false, session: null, error: byId.error.message };
@@ -2196,7 +2456,7 @@ export async function fetchAllStudentSessionsFromSupabase(
         data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
         error: firstRes.error,
       };
-    }, 4);
+    }, 1);
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2258,7 +2518,7 @@ export async function fetchExamResultsWithStatusFromSupabase(options?: {
         data: firstRes.data as unknown as SupabaseExamSessionRow[] | null,
         error: firstRes.error,
       };
-    }, 4);
+    }, 1);
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -2300,7 +2560,7 @@ export async function fetchViolationLogsWithStatusFromSupabase(
           .select(VIOLATION_LOG_COLUMNS)
           .order('created_at', { ascending: false })
           .limit(limitCount),
-      4
+      1
     );
 
     if (error) {
@@ -2887,12 +3147,16 @@ export async function fetchExamSchedulesFromSupabase(options?: {
       SCHEDULES_CACHE_STORAGE_KEY,
       options?.maxAgeMs ?? DEFAULT_STATIC_CACHE_TTL_MS
     );
-    if (Array.isArray(cached) && cached.length > 0) {
+    if (Array.isArray(cached)) {
       return { schedules: cached, fromCache: true };
     }
   }
 
   if (!isSupabaseConfigured || !supabase) {
+    const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    if (Array.isArray(stale)) {
+      return { schedules: stale, fromCache: true };
+    }
     return {
       schedules: null,
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
@@ -2907,25 +3171,31 @@ export async function fetchExamSchedulesFromSupabase(options?: {
           .select(EXAM_SCHEDULE_COLUMNS)
           .order('scheduled_date', { ascending: true })
           .order('start_time', { ascending: true }),
-      4
+      1
     );
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
       console.warn('[Supabase] fetchExamSchedules failed:', exactMessage);
+      const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+      if (Array.isArray(stale)) {
+        return { schedules: stale, fromCache: true };
+      }
       return { schedules: null, error: exactMessage };
     }
 
     const mapped = (data || []).map(row =>
       mapSupabaseRowToExamSchedule(row as unknown as SupabaseExamScheduleRow)
     );
-    if (mapped.length > 0) {
-      writeTimestampedCache(SCHEDULES_CACHE_STORAGE_KEY, mapped);
-    }
+    writeTimestampedCache(SCHEDULES_CACHE_STORAGE_KEY, mapped);
     return { schedules: mapped, fromCache: false };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.warn('[Supabase] fetchExamSchedules network error:', exactMessage);
+    const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    if (Array.isArray(stale)) {
+      return { schedules: stale, fromCache: true };
+    }
     return { schedules: null, error: exactMessage };
   }
 }
@@ -3189,12 +3459,16 @@ export async function fetchQuestionsFromSupabase(options?: {
       QUESTIONS_CACHE_STORAGE_KEY,
       options?.maxAgeMs ?? DEFAULT_STATIC_CACHE_TTL_MS
     );
-    if (Array.isArray(cached) && cached.length > 0) {
+    if (Array.isArray(cached)) {
       return { questions: cached, fromCache: true };
     }
   }
 
   if (!isSupabaseConfigured || !supabase) {
+    const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    if (Array.isArray(stale)) {
+      return { questions: stale, fromCache: true };
+    }
     return { questions: null };
   }
 
@@ -3206,26 +3480,33 @@ export async function fetchQuestionsFromSupabase(options?: {
           .from('cbt_questions')
           .select(QUESTION_COLUMNS)
           .order('number', { ascending: true }),
-      4
+      1
     );
 
     if (error) {
       if (isMissingQuestionsTableError(error)) {
+        writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, []);
         return { questions: null, tableMissing: true };
       }
       const exactMessage = formatSupabaseError(error);
-      console.error('[Supabase] fetchQuestions failed:', exactMessage);
+      console.warn('[Supabase] fetchQuestions failed:', exactMessage);
+      const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+      if (Array.isArray(stale)) {
+        return { questions: stale, fromCache: true };
+      }
       return { questions: null, error: exactMessage };
     }
 
     const mapped = ((data || []) as unknown as SupabaseQuestionRow[]).map(mapSupabaseRowToQuestion);
-    if (mapped.length > 0) {
-      writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, mapped);
-    }
+    writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, mapped);
     return { questions: mapped, fromCache: false };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
-    console.error('[Supabase] fetchQuestions network error:', exactMessage);
+    console.warn('[Supabase] fetchQuestions network error:', exactMessage);
+    const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    if (Array.isArray(stale)) {
+      return { questions: stale, fromCache: true };
+    }
     return { questions: null, error: exactMessage };
   }
 }

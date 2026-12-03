@@ -1331,7 +1331,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     {isSupabaseConfigured
                       ? realtimeStatus === 'PAUSED'
                         ? `Hemat Kuota · Jeda (Tab Tidak Aktif)`
-                        : `Hemat Kuota · Auto-Refresh 30d${lastSyncTime ? ` · ${lastSyncTime}` : ''}`
+                        : `Hemat Kuota · Auto-Refresh 45d${lastSyncTime ? ` · ${lastSyncTime}` : ''}`
                       : `Auto-Sync Lokal${lastSyncTime ? ` (${lastSyncTime})` : ''}`}
                   </span>
                 </div>

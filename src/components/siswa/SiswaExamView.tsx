@@ -47,6 +47,7 @@ import { fetchServerData } from '../../utils/apiSync';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
   submitExamToSupabase,
+  SubmitExamResult,
   recordViolationToSupabase,
   fetchStudentSessionStatusFromSupabase,
   FetchStudentSessionStatusResult,
@@ -74,7 +75,6 @@ import {
 import { validateExamSchedule, formatDateIndo } from '../../utils/scheduleValidator';
 import { downloadExamCardsAsHtml } from '../../utils/cardDownloader';
 import { 
-  calculateProvisionalScore, 
   getStudentSessionDeviceId, 
   detectClientDeviceInfo 
 } from '../../utils/sessionDevice';
@@ -167,6 +167,15 @@ interface SiswaExamViewProps {
   questionBank: QuestionBank;
   session: StudentExamSession;
   onUpdateSession: (updatedSession: StudentExamSession, options?: { skipSupabaseMirror?: boolean }) => void;
+  onSubmitStudentExam?: (params: {
+    session: StudentExamSession;
+    exam: ExamSchedule;
+    forcedStatus?: 'completed' | 'force_submitted';
+    customLockReason?: string;
+    keepLocked?: boolean;
+    floatingWindowCount?: number;
+    onRetryStatus?: (attempt: number, maxAttempts: number, statusMessage: string) => void;
+  }) => Promise<SubmitExamResult>;
   onRecordViolation: (type: ViolationType, details: string) => void;
   schoolSetting: SchoolSetting;
   onExitExam: () => void;
@@ -185,6 +194,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   questionBank,
   session,
   onUpdateSession,
+  onSubmitStudentExam,
   onRecordViolation,
   schoolSetting,
   onExitExam,
@@ -301,8 +311,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const [showMobileQuestionList, setShowMobileQuestionList] = useState(false);
 
   const reportSyncError = (message: string) => {
-    setSyncErrorBanner(message);
-    onSupabaseError?.(message);
+    // Silent Background Queue Mode: never alarm students with red database/network error banners;
+    // failed writes are queued automatically in localStorage and retried every 15 seconds.
+    console.warn('[CBT Student Silent Sync]', message);
   };
 
   const clearSyncError = () => {
@@ -1613,16 +1624,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return { unlocked: false };
   };
 
-  // 1. Ultra-Low Traffic Mount Check: ONLY query Supabase on mount if student is resuming an active/locked exam
-  // (Not-started exam cards already received their session status once on login — 0 extra SELECT queries).
+  // 1. Extreme Local-First Mount Check: ONLY query Supabase on mount if student is LOCKED waiting for Operator unlock.
+  // Active `in_progress` exams and `not_started` cards read straight from `localStorage` (0 Supabase SELECTs on page refresh).
   useEffect(() => {
     if (!isSupabaseConfigured || !student.nis || !exam.id) return;
     const current = sessionRef.current;
-    const needsRemoteReconcile =
-      current.isLocked ||
-      current.status === 'locked' ||
-      current.status === 'in_progress' ||
-      hasStartedRef.current;
+    const needsRemoteReconcile = Boolean(current.isLocked || current.status === 'locked');
     if (!needsRemoteReconcile) return;
 
     let cancelled = false;
@@ -1687,22 +1694,19 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   }, [session.isLocked, session.status, session.id, student.nis, exam.id, exam.durationMinutes]);
 
   // Build the latest authoritative local session snapshot from `localAnswersRef.current`
+  // (Never reads answer keys inside SiswaExamView — official grading runs in guarded submit handler)
   const buildLocalSessionSnapshot = (overrides?: Partial<StudentExamSession>): StudentExamSession => {
     const latest = sessionRef.current;
     const answersSnapshot = overrides?.answers ?? localAnswersRef.current;
-    const { scorePg, scoreEssay, finalScore } = calculateProvisionalScore(
-      questions,
-      answersSnapshot,
-      latest.scoreEssay || 0
-    );
+    const answeredCount = Object.values(answersSnapshot).filter(
+      a => a && a.answer !== '' && a.answer !== undefined && (!Array.isArray(a.answer) || a.answer.length > 0)
+    ).length;
     return {
       ...latest,
       ...overrides,
       answers: answersSnapshot,
-      scorePg,
-      scoreEssay,
-      finalScore,
-      isPassed: finalScore >= exam.kkm,
+      answeredCount,
+      totalQuestions: questions.length,
       currentQuestionIndex: overrides?.currentQuestionIndex ?? currentQuestionIndexRef.current,
       timeRemainingSeconds: overrides?.timeRemainingSeconds ?? timeRemainingRef.current,
       isOnline: overrides?.isOnline ?? true,
@@ -1933,9 +1937,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     return () => clearInterval(timer);
   }, [hasStarted, session.status, session.isLocked, isInCooldown]);
 
-  // Ultra-Low Traffic Emergency Periodic Sync: every 3 minutes (180s) + random jitter (0–20s),
+  // Extreme Local-First Emergency Periodic Sync: every 4 minutes (240s) + random jitter (0–30s),
   // AND strictly skipped if no new answer changes occurred since the last sync (`hasUnsavedCloudDeltaRef`).
-  // Keeps 1 student over a 90-minute exam at <= 15-30 total requests (safe for 500+ concurrent students on Free Tier).
+  // On network/429/503 failure, enqueues silently for 15-second background retry with ZERO red errors shown to students.
   useEffect(() => {
     if (!hasStarted || session.status !== 'in_progress' || session.isLocked) return;
 
@@ -1944,7 +1948,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const scheduleNextBatchedSync = () => {
       if (cancelled) return;
-      const delayMs = 180_000 + Math.floor(Math.random() * 20_000);
+      const delayMs = 240_000 + Math.floor(Math.random() * 30_000);
       batchedSyncTimer = setTimeout(async () => {
         if (cancelled) return;
         const latest = sessionRef.current;
@@ -1971,7 +1975,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
               hasUnsavedCloudDeltaRef.current = false;
               clearSyncError();
             } else if (!res.skipped && res.error) {
-              console.warn('[CBT Emergency 3m Sync] Ditunda ke siklus berikutnya (jawaban aman di lokal):', res.error);
+              console.warn('[CBT Emergency 4m Sync] Masuk antrean latar belakang 15d (jawaban aman di lokal):', res.error);
             }
             if (!hasPendingTextSyncRef.current) {
               setSaveStatus('saved');
@@ -2758,20 +2762,21 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     setIsQueuedOffline(Boolean(getPendingSubmissionForExam(student.nis, exam.id)));
   }, [student.nis, exam.id]);
 
-  // Background auto-sync for queued offline exam submission:
-  // Listens to `window` online event AND runs a 5-second background check until delivered to Supabase
+  // Silent Background Auto-Retry for queued offline exam submission:
+  // Listens to `window` online event AND retries silently every 15 seconds until delivered to Supabase
+  // (continues running seamlessly even after student transitions to the Completed screen).
   useEffect(() => {
-    if (!isQueuedOffline || isSessionCompleted(session.status)) return;
+    if (!isQueuedOffline) return;
 
     let cancelled = false;
     const tryAutoFlushPending = async () => {
       if (cancelled || isSubmitting) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const queued = getPendingSubmissionForExam(student.nis, exam.id);
       if (!queued) {
         setIsQueuedOffline(false);
         return;
       }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
       setIsAutoSyncingQueue(true);
       try {
@@ -2783,15 +2788,17 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         const synced = res.syncedSessions.find(
           s => s.nis.trim() === student.nis.trim() && s.examId === exam.id
         );
-        if (synced) {
+        if (synced || !getPendingSubmissionForExam(student.nis, exam.id)) {
           clearSyncError();
           clearActiveExamFromPersistedStudentSession();
-          sessionRef.current = synced;
+          if (synced) {
+            sessionRef.current = synced;
+            onUpdateSession(synced, { skipSupabaseMirror: true });
+          }
           setIsQueuedOffline(false);
           setSubmitError(null);
           setSubmitRetryStatus(null);
           setJustCompletedExamId(exam.id);
-          onUpdateSession(synced, { skipSupabaseMirror: true });
           setShowSubmitConfirm(false);
           setSaveStatus('saved');
         }
@@ -2809,20 +2816,18 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     window.addEventListener('online', handleOnline);
     const pollInterval = setInterval(() => {
       void tryAutoFlushPending();
-    }, 5000);
-
-    // Attempt immediately if signal already came back
-    void tryAutoFlushPending();
+    }, 15_000);
 
     return () => {
       cancelled = true;
       window.removeEventListener('online', handleOnline);
       clearInterval(pollInterval);
     };
-  }, [isQueuedOffline, isSubmitting, student.nis, exam.id, session.status]);
+  }, [isQueuedOffline, isSubmitting, student.nis, exam.id]);
 
-  // Submission function (`submitExam`): flushes local essay answers, auto-retries up to 4x with backoff,
-  // and falls back safely to `cbt_pending_submissions` offline queue if connection is down
+  // Submission function (`submitExam`): flushes local essay answers, attempts fast delivery,
+  // and on Load failed / 429 / 503 silently queues in localStorage for 15-second background auto-retry
+  // WITHOUT ever displaying a red error banner to the student.
   const submitExam = async (
     forcedStatus: 'completed' | 'force_submitted' = 'completed',
     customLockReason?: string,
@@ -2832,7 +2837,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
-    setSubmitRetryStatus('Mengirim lembar jawaban ke server... (Percobaan 1/4)');
+    setSubmitRetryStatus('Mengirim lembar jawaban ke server...');
 
     try {
       // Cancel any pending essay debounce and guarantee the very latest localAnswers are persisted & submitted
@@ -2850,55 +2855,57 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       sessionRef.current = latestSnapshot;
       flushSingleSessionToLocalStorage(latestSnapshot);
 
-      const result = await submitExamToSupabase({
-        session: latestSnapshot,
-        questions,
-        exam,
-        forcedStatus,
-        customLockReason,
-        keepLocked: Boolean(options?.keepLocked),
-        floatingWindowCount: options?.floatingWindowCount,
-        onRetryStatus: (_attempt, _max, statusMsg) => {
-          setSubmitRetryStatus(statusMsg);
-        },
-      });
+      const result = onSubmitStudentExam
+        ? await onSubmitStudentExam({
+            session: latestSnapshot,
+            exam,
+            forcedStatus,
+            customLockReason,
+            keepLocked: Boolean(options?.keepLocked),
+            floatingWindowCount: options?.floatingWindowCount,
+            onRetryStatus: (_attempt, _max, statusMsg) => {
+              setSubmitRetryStatus(statusMsg);
+            },
+          })
+        : await submitExamToSupabase({
+            session: latestSnapshot,
+            questions,
+            exam,
+            forcedStatus,
+            customLockReason,
+            keepLocked: Boolean(options?.keepLocked),
+            floatingWindowCount: options?.floatingWindowCount,
+            onRetryStatus: (_attempt, _max, statusMsg) => {
+              setSubmitRetryStatus(statusMsg);
+            },
+          });
 
       if (!result.success) {
-        // For mandatory locked Auto-Submit (3x Floating Window), transition immediately to the final termination screen
-        // even when offline (while background offline queue automatically retries sending to Supabase)
-        if (options?.keepLocked && (result.queuedOffline || result.isNetworkError)) {
-          setIsQueuedOffline(true);
-          setSubmitError(result.error || FRIENDLY_OFFLINE_SUBMIT_MESSAGE);
-          isIntentionalFullscreenExitRef.current = true;
-          setIsFallbackFullscreen(false);
-          clearActiveExamFromPersistedStudentSession();
-          sessionRef.current = result.session;
-          setJustCompletedExamId(exam.id);
-          onUpdateSession(result.session, { skipSupabaseMirror: true });
-          setShowSubmitConfirm(false);
-          setFocusLostWarning(null);
-          setViolationAlert(null);
-          void exitFullscreenSafely();
-          return false;
-        }
-        if (result.queuedOffline || result.isNetworkError) {
-          setIsQueuedOffline(true);
-          setSubmitError(result.error || FRIENDLY_OFFLINE_SUBMIT_MESSAGE);
-          return false;
-        }
-        const errMsg =
-          result.error || 'Gagal menyimpan hasil ujian ke database. Silakan klik "Coba Kirim Lagi".';
-        setSubmitError(errMsg);
-        reportSyncError(`Pengumpulan ujian ke Supabase gagal: ${errMsg}`);
-        return false;
+        // Silent Background Queue Mode: NEVER show red error or trap student on submit modal!
+        // Transition calmly to Completed Screen while the 15-second background queue delivers automatically.
+        setIsQueuedOffline(true);
+        setSubmitError(null);
+        isIntentionalFullscreenExitRef.current = true;
+        setIsFallbackFullscreen(false);
+        clearSyncError();
+        clearActiveExamFromPersistedStudentSession();
+        sessionRef.current = result.session;
+        flushSingleSessionToLocalStorage(result.session);
+        setJustCompletedExamId(exam.id);
+        onUpdateSession(result.session, { skipSupabaseMirror: true });
+        setShowSubmitConfirm(false);
+        setFocusLostWarning(null);
+        setViolationAlert(null);
+        setSaveStatus('saved');
+        void exitFullscreenSafely();
+        return true;
       }
 
-      // Only transition screen AFTER database persistence is confirmed
+      // Database persistence confirmed immediately
       isIntentionalFullscreenExitRef.current = true;
       setIsFallbackFullscreen(false);
       clearSyncError();
       setIsQueuedOffline(false);
-      // Keep student login identity intact; clear ONLY this finished exam's active_exam_id
       clearActiveExamFromPersistedStudentSession();
       sessionRef.current = result.session;
       setJustCompletedExamId(exam.id);
@@ -2910,18 +2917,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       void exitFullscreenSafely();
       return true;
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err || '');
-      const looksLikeNetwork =
-        rawMsg.toLowerCase().includes('fetch') ||
-        rawMsg.toLowerCase().includes('network') ||
-        (typeof navigator !== 'undefined' && navigator.onLine === false);
-      if (looksLikeNetwork) {
-        setIsQueuedOffline(true);
-        setSubmitError(FRIENDLY_OFFLINE_SUBMIT_MESSAGE);
-      } else {
-        setSubmitError(rawMsg || 'Terjadi kendala saat mengirim jawaban. Silakan coba lagi.');
-        reportSyncError(`Pengumpulan ujian gagal: ${rawMsg}`);
-      }
+      console.warn('[CBT Student Silent Submit Fallback]:', err);
+      setIsQueuedOffline(true);
+      setSubmitError(null);
       return false;
     } finally {
       isSubmittingRef.current = false;
@@ -3972,6 +3970,16 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           {isAutoSubmitLogout ? (
             <div className="mt-2 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 text-left leading-relaxed">
               <strong>Pemberitahuan Sistem:</strong> Ujian Anda untuk <strong>{exam.title}</strong> telah ditutup dan dikumpulkan secara otomatis karena mencapai batas maksimal <strong>3 kali keluar akun (logout) / pelanggaran saat ujian berlangsung</strong>. Nilai Anda telah dihitung dari jawaban terakhir dan langsung tersimpan ke Rekap Nilai Operator.
+            </div>
+          ) : isQueuedOffline ? (
+            <div className="mt-2 p-3 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-900 text-left leading-relaxed space-y-1">
+              <div className="font-bold text-sky-950 flex items-center gap-1.5">
+                <RefreshCw className={`w-3.5 h-3.5 text-sky-600 shrink-0 ${isAutoSyncingQueue ? 'animate-spin' : ''}`} />
+                <span>Jawaban Aman Tersimpan · Sinkronisasi Latar Belakang Aktif</span>
+              </div>
+              <p className="text-[11px] text-sky-800">
+                Terima kasih {student.name}, jawaban Anda untuk <strong>{exam.title}</strong> sudah aman tersimpan di perangkat ini. Server sedang padat dan sistem akan mengirim otomatis setiap 15 detik hingga selesai. Mohon biarkan halaman ini terbuka beberapa saat.
+              </p>
             </div>
           ) : (
             <p className="text-xs text-slate-500 mt-1">
@@ -5161,7 +5169,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
               {isSubmitting
                 ? (submitRetryStatus || 'Menghubungkan ke server... Mohon jangan tutup halaman ini.')
                 : isQueuedOffline
-                  ? 'Sistem sedang memantau koneksi internet Anda secara otomatis setiap 5 detik.'
+                  ? 'Jawaban Anda aman tersimpan di perangkat ini. Sistem akan mengirim otomatis di latar belakang setiap 15 detik.'
                   : 'Apakah Anda yakin ingin menyelesaikan dan mengumpulkan lembar jawaban ujian ini? Nilai akan langsung dikirim ke Operator dan Guru.'}
             </p>
             {isSubmitting && submitRetryStatus && (
@@ -5170,41 +5178,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 <span>{submitRetryStatus}</span>
               </div>
             )}
-            {!isSubmitting && submitError && (
-              <div className={`p-3 rounded-xl text-left text-xs space-y-1.5 border ${
-                isQueuedOffline
-                  ? 'bg-amber-50 border-amber-300 text-amber-900'
-                  : 'bg-rose-50 border-rose-200 text-rose-700'
-              }`}>
-                <div className={`font-bold flex items-center gap-1.5 ${
-                  isQueuedOffline ? 'text-amber-900' : 'text-rose-800'
-                }`}>
-                  {isQueuedOffline ? (
-                    <WifiOff className="w-4 h-4 shrink-0 text-amber-600" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-                  )}
-                  <span>
-                    {isQueuedOffline
-                      ? 'Menunggu Koneksi Internet Kembali'
-                      : 'Pengiriman Gagal (Detail Error Database)'}
-                  </span>
+            {!isSubmitting && isQueuedOffline && (
+              <div className="p-3 rounded-xl text-left text-xs space-y-1.5 border bg-sky-50 border-sky-200 text-sky-900">
+                <div className="font-bold flex items-center gap-1.5 text-sky-950">
+                  <RefreshCw className={`w-4 h-4 shrink-0 text-sky-600 ${isAutoSyncingQueue ? 'animate-spin' : ''}`} />
+                  <span>Antrean Sinkronisasi Latar Belakang Aktif</span>
                 </div>
-                <p className={`text-[11px] break-words leading-relaxed ${
-                  isQueuedOffline ? 'font-sans text-amber-900' : 'font-mono text-rose-700'
-                }`}>
-                  {submitError}
+                <p className="text-[11px] break-words leading-relaxed text-sky-800">
+                  {FRIENDLY_OFFLINE_SUBMIT_MESSAGE}
                 </p>
-                {isQueuedOffline && (
-                  <div className="pt-1 flex items-center gap-1.5 text-[10px] font-semibold text-amber-700">
-                    <RefreshCw className={`w-3 h-3 ${isAutoSyncingQueue ? 'animate-spin' : ''}`} />
-                    <span>
-                      {isAutoSyncingQueue
-                        ? 'Mencoba mengirim ulang otomatis ke server...'
-                        : 'Antrean lokal aktif — akan terkirim otomatis saat sinyal pulih.'}
-                    </span>
-                  </div>
-                )}
               </div>
             )}
             <div className="flex items-center justify-center gap-2 pt-2">

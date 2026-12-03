@@ -14,8 +14,17 @@ export const STORAGE_KEYS = {
   SETTING: `${STORAGE_KEY_PREFIX}SETTING`,
   LOGS: `${STORAGE_KEY_PREFIX}LOGS`,
   ACTIVE_STUDENT_AUTH: `${STORAGE_KEY_PREFIX}ACTIVE_STUDENT_AUTH`,
+  ACTIVE_USER_AUTH: `${STORAGE_KEY_PREFIX}ACTIVE_USER_AUTH`,
   EXAM_INTEGRITY_AGREEMENTS: `${STORAGE_KEY_PREFIX}EXAM_INTEGRITY_AGREEMENTS`
 };
+
+export interface PersistedUserSession {
+  role: 'operator' | 'guru';
+  id: string;
+  usernameOrNip: string;
+  name: string;
+  saved_at: number;
+}
 
 export interface PersistedStudentSession {
   role: 'siswa';
@@ -175,6 +184,113 @@ export function clearPersistedStudentSession(): void {
   }
 }
 
+/**
+ * Load persisted Operator / Guru authenticated session from sessionStorage
+ * (automatically clears when browser tab closes; strictly validates role & identity).
+ */
+export function loadPersistedUserSession(): PersistedUserSession | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.ACTIVE_USER_AUTH);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedUserSession>;
+    if (
+      parsed &&
+      (parsed.role === 'operator' || parsed.role === 'guru') &&
+      typeof parsed.id === 'string' &&
+      parsed.id.trim().length > 0 &&
+      typeof parsed.usernameOrNip === 'string' &&
+      parsed.usernameOrNip.trim().length > 0
+    ) {
+      return {
+        role: parsed.role,
+        id: parsed.id,
+        usernameOrNip: parsed.usernameOrNip,
+        name: typeof parsed.name === 'string' ? parsed.name : '',
+        saved_at: typeof parsed.saved_at === 'number' ? parsed.saved_at : Date.now(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedUserSession(account: UserAccount): void {
+  try {
+    const payload: PersistedUserSession = {
+      role: account.role,
+      id: account.id,
+      usernameOrNip: account.usernameOrNip,
+      name: account.name,
+      saved_at: Date.now(),
+    };
+    sessionStorage.setItem(STORAGE_KEYS.ACTIVE_USER_AUTH, JSON.stringify(payload));
+  } catch (e) {
+    console.warn('Gagal menyimpan sesi pengguna:', e);
+  }
+}
+
+export function clearPersistedUserSession(): void {
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.ACTIVE_USER_AUTH);
+    localStorage.removeItem(STORAGE_KEYS.ACTIVE_USER_AUTH);
+  } catch (e) {
+    console.warn('Gagal menghapus sesi pengguna:', e);
+  }
+}
+
+/**
+ * Strips all answer keys (`correctAnswers`, `correctAnswerText`, `essayRubric`,
+ * `options[].isCorrect`, `matchingPairs[].rightText`, `statements[].correctAnswer`)
+ * before passing questions to the student exam UI (`SiswaExamView`).
+ */
+export function sanitizeQuestionBankForStudent(bank: QuestionBank): QuestionBank {
+  return {
+    ...bank,
+    questions: (bank.questions || []).map(q => {
+      const safeOptions = (q.options || []).map(opt => ({
+        id: opt.id,
+        text: opt.text,
+        ...(opt.imageUrl ? { imageUrl: opt.imageUrl } : {}),
+      }));
+
+      let safeMatchingPairs = q.matchingPairs;
+      let safeMatchingRightOptions = q.matchingRightOptions;
+      if (q.matchingPairs && q.matchingPairs.length > 0) {
+        if (!safeMatchingRightOptions || safeMatchingRightOptions.length === 0) {
+          // Sort choices alphabetically so option order never leaks pair correspondence
+          safeMatchingRightOptions = Array.from(
+            new Set(q.matchingPairs.map(m => m.rightText).filter(Boolean))
+          ).sort((a, b) => a.localeCompare(b, 'id-ID'));
+        }
+        safeMatchingPairs = q.matchingPairs.map(pair => ({
+          id: pair.id,
+          leftText: pair.leftText,
+          rightText: '',
+          ...(pair.leftImageUrl ? { leftImageUrl: pair.leftImageUrl } : {}),
+        }));
+      }
+
+      const safeStatements = q.statements?.map(st => ({
+        id: st.id,
+        text: st.text,
+        correctAnswer: '' as unknown as 'BENAR' | 'SALAH',
+      }));
+
+      return {
+        ...q,
+        options: safeOptions,
+        matchingPairs: safeMatchingPairs,
+        matchingRightOptions: safeMatchingRightOptions,
+        statements: safeStatements,
+        correctAnswers: undefined,
+        correctAnswerText: undefined,
+        essayRubric: undefined,
+      };
+    }),
+  };
+}
+
 const buildIntegrityKey = (studentNis: string, examId: string): string =>
   `${studentNis.trim()}__${examId.trim()}`;
 
@@ -265,6 +381,7 @@ export function clearCbtStorage(): void {
   try {
     Object.values(STORAGE_KEYS).forEach(k => localStorage.removeItem(k));
     sessionStorage.removeItem(STORAGE_KEYS.ACTIVE_STUDENT_AUTH);
+    sessionStorage.removeItem(STORAGE_KEYS.ACTIVE_USER_AUTH);
   } catch (e) {
     console.warn('Gagal membersihkan localStorage:', e);
   }

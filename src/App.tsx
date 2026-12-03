@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
   UserRole, 
   UserAccount, 
@@ -46,6 +46,10 @@ import {
   savePersistedStudentSession,
   clearActiveExamFromPersistedStudentSession,
   clearPersistedStudentSession,
+  loadPersistedUserSession,
+  savePersistedUserSession,
+  clearPersistedUserSession,
+  sanitizeQuestionBankForStudent,
   clearExamIntegrityAgreement
 } from './utils/dataSync';
 import { 
@@ -74,7 +78,8 @@ import {
   upsertMultipleQuestionsToSupabase,
   deleteQuestionsFromSupabase,
   getPendingSubmissions,
-  flushPendingSubmissionsToSupabase,
+  hasAnyPendingBackgroundQueue,
+  flushAllPendingBackgroundQueues,
   recordForcedLogoutToSupabase,
   submitExamToSupabase,
   calculateLogoutPenalty
@@ -206,23 +211,49 @@ export default function App() {
     }
     return INITIAL_EXAMS;
   });
-  // Read persisted active student session once for seamless auto-restore on page refresh
-  const initialPersistedStudentRef = useRef(loadPersistedStudentSession());
+  // Strictly validate persisted sessions against authoritative accounts (never trust unverified storage claims)
+  const initialPersistedUserRef = useRef(loadPersistedUserSession());
+  const resolvedInitialUser: UserAccount | null = (() => {
+    const persisted = initialPersistedUserRef.current;
+    if (!persisted) return null;
+    if (persisted.role === 'operator') {
+      if (
+        operator.id === persisted.id &&
+        operator.usernameOrNip.trim() === persisted.usernameOrNip.trim()
+      ) {
+        return operator;
+      }
+      clearPersistedUserSession();
+      return null;
+    }
+    if (persisted.role === 'guru') {
+      const matchedTeacher = teachers.find(
+        t =>
+          t.role === 'guru' &&
+          t.id === persisted.id &&
+          t.usernameOrNip.trim() === persisted.usernameOrNip.trim()
+      );
+      if (matchedTeacher) return matchedTeacher;
+      clearPersistedUserSession();
+      return null;
+    }
+    clearPersistedUserSession();
+    return null;
+  })();
+
+  const initialPersistedStudentRef = useRef(
+    resolvedInitialUser ? null : loadPersistedStudentSession()
+  );
   const resolvedInitialStudent: Student | null = (() => {
+    if (resolvedInitialUser) return null;
     const persisted = initialPersistedStudentRef.current;
     if (!persisted) return null;
     const matched = students.find(
-      s => s.id === persisted.student_id || s.nis.trim() === persisted.student_nis.trim()
+      s => s.id === persisted.student_id && s.nis.trim() === persisted.student_nis.trim()
     );
     if (matched) return matched;
-    return {
-      id: persisted.student_id,
-      nis: persisted.student_nis,
-      name: persisted.student_name || persisted.student_nis,
-      classId: persisted.class_id || 'cls-1',
-      className: persisted.class_name || 'VII',
-      gender: 'L'
-    };
+    clearPersistedStudentSession();
+    return null;
   })();
 
   const [selectedExamId, setSelectedExamId] = useState<string>(() => {
@@ -256,11 +287,13 @@ export default function App() {
   const lastKnownTimestamp = useRef<number>(0);
   const isSyncingFromServer = useRef<boolean>(false);
 
-  // Authentication State (auto-restored from localStorage if student refreshed during active session)
-  const [currentRole, setCurrentRole] = useState<UserRole | null>(() =>
-    resolvedInitialStudent ? 'siswa' : null
-  );
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  // Authentication State (strictly validated against authoritative role records)
+  const [currentRole, setCurrentRole] = useState<UserRole | null>(() => {
+    if (resolvedInitialUser) return resolvedInitialUser.role;
+    if (resolvedInitialStudent) return 'siswa';
+    return null;
+  });
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => resolvedInitialUser);
   const [currentStudent, setCurrentStudent] = useState<Student | null>(() => resolvedInitialStudent);
   const [showPasswordChangeModal, setShowPasswordChangeModal] = useState<boolean>(false);
 
@@ -579,13 +612,20 @@ export default function App() {
     const initialRole = currentRoleRef.current;
     const restoredStudentNis = currentStudentRef.current?.nis?.trim() || '';
     const shouldFetchFullSchoolData = initialRole === 'operator' || initialRole === 'guru';
+    const persistedStudentSnap = initialRole === 'siswa' ? loadPersistedStudentSession() : null;
+    const studentHasLocalActiveExam = Boolean(
+      persistedStudentSnap &&
+        persistedStudentSnap.active_exam_id &&
+        persistedStudentSnap.has_started &&
+        !persistedStudentSnap.is_locked
+    );
 
     Promise.all([
       fetchServerData(),
       isSupabaseConfigured
         ? shouldFetchFullSchoolData
           ? fetchExamResultsWithStatusFromSupabase({ includeAnswers: initialRole === 'guru' })
-          : restoredStudentNis
+          : restoredStudentNis && !studentHasLocalActiveExam
             ? fetchAllStudentSessionsFromSupabase(restoredStudentNis)
             : Promise.resolve({ sessions: null, error: undefined as string | undefined })
         : Promise.resolve({ sessions: null, error: undefined as string | undefined }),
@@ -767,7 +807,7 @@ export default function App() {
   }, []);
 
   // 1b. ULTRA-LOW TRAFFIC MODE — ZERO Supabase Realtime WebSocket Channels anywhere!
-  // - Operator Dashboard: Manual Refresh + lightweight 30-second auto-polling (NO `answers_json`),
+  // - Operator Dashboard: Manual Refresh + lightweight 45-second auto-polling (NO `answers_json`),
   //   automatically paused whenever the browser tab is hidden/minimized (`document.visibilityState !== 'visible'`).
   // - Guru Dashboard: One-time load (with `answers_json` for Essay Grading) + manual refresh.
   // - Student / Login: ZERO background polling and ZERO Realtime channels.
@@ -788,7 +828,7 @@ export default function App() {
       return;
     }
 
-    const OPERATOR_POLL_INTERVAL_MS = 30_000;
+    const OPERATOR_POLL_INTERVAL_MS = 45_000;
     let cancelled = false;
     let isFetching = false;
 
@@ -799,7 +839,7 @@ export default function App() {
         return;
       }
       isFetching = true;
-      setRealtimeStatus('POLLING_30S');
+      setRealtimeStatus('POLLING_45S');
       try {
         await handleRefreshFromSupabase({ includeAnswers: false, forceRefreshSchedules: false });
       } finally {
@@ -810,7 +850,7 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (typeof document === 'undefined') return;
       if (document.visibilityState === 'visible') {
-        setRealtimeStatus('POLLING_30S');
+        setRealtimeStatus('POLLING_45S');
       } else {
         setRealtimeStatus('PAUSED');
       }
@@ -819,7 +859,7 @@ export default function App() {
     setRealtimeStatus(
       typeof document !== 'undefined' && document.visibilityState !== 'visible'
         ? 'PAUSED'
-        : 'POLLING_30S'
+        : 'POLLING_45S'
     );
     void runOperatorPoll();
 
@@ -840,22 +880,22 @@ export default function App() {
     };
   }, [currentRole]);
 
-  // 1d. Offline Submission Queue Auto-Sync (`cbt_pending_submissions`):
-  // Listens to `window` online event AND checks every 15 seconds ONLY when queued offline submissions exist (0 requests when queue is empty)
+  // 1d. Silent Background Queue & Auto-Retry (`cbt_pending_submissions` + `cbt_pending_sync_ops_v1`):
+  // Retries silently every 15 seconds AND on `window` online event ONLY when queued items exist (0 requests when empty)
   useEffect(() => {
     if (!isSupabaseConfigured) return;
 
     let cancelled = false;
     const runPendingQueueFlush = async () => {
       if (cancelled) return;
-      const queued = getPendingSubmissions();
-      setPendingSubmissionsCount(queued.length);
-      if (queued.length === 0) return;
+      const queuedSubs = getPendingSubmissions();
+      setPendingSubmissionsCount(queuedSubs.length);
+      if (!hasAnyPendingBackgroundQueue()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
-      const res = await flushPendingSubmissionsToSupabase();
+      const res = await flushAllPendingBackgroundQueues();
       if (cancelled) return;
-      setPendingSubmissionsCount(res.remainingCount);
+      setPendingSubmissionsCount(res.remainingSubmissionsCount);
 
       if (res.syncedSessions.length > 0) {
         const merged = reconcileSessionsWithStudents(
@@ -883,7 +923,7 @@ export default function App() {
 
         clearSupabaseErrorNotification();
         triggerSyncNotification(
-          `Koneksi pulih! ${res.syncedSessions.length} lembar jawaban tertunda berhasil dikirim otomatis ke server.`
+          `${res.syncedSessions.length} lembar jawaban tersimpan berhasil disinkronkan otomatis ke server.`
         );
       }
     };
@@ -895,9 +935,9 @@ export default function App() {
     window.addEventListener('online', handleWindowOnline);
     const queuePollInterval = setInterval(() => {
       void runPendingQueueFlush();
-    }, 15000);
+    }, 15_000);
 
-    // Run once on mount in case student reopened browser after offline submit
+    // Run once on mount in case browser reopened with queued items
     void runPendingQueueFlush();
 
     return () => {
@@ -1012,25 +1052,88 @@ export default function App() {
     return () => clearInterval(syncInterval);
   }, []);
 
-  // Navigation: 'overview' | 'operator' | 'guru' | 'siswa' | 'panduan' | 'login'
-  // Auto-restore directly into 'siswa' exam view if an active student session is persisted
-  const [activeSection, setActiveSection] = useState<string>(() =>
-    resolvedInitialStudent ? 'siswa' : 'login'
+  // Role-Based Route Guard: only authenticated users can access their respective module
+  const isSectionAllowedForRole = useCallback(
+    (section: string, role: UserRole | null): boolean => {
+      if (!role) {
+        return section === 'login' || section === 'panduan';
+      }
+      if (role === 'siswa') {
+        return section === 'siswa';
+      }
+      if (role === 'guru') {
+        return section === 'guru' || section === 'panduan';
+      }
+      if (role === 'operator') {
+        return section === 'operator' || section === 'overview' || section === 'panduan';
+      }
+      return section === 'login';
+    },
+    []
   );
 
-  // Persistence to localStorage: ensures ALL data remains saved across logout & page reload
+  const [activeSection, setActiveSection] = useState<string>(() => {
+    if (resolvedInitialUser) return resolvedInitialUser.role;
+    if (resolvedInitialStudent) return 'siswa';
+    return 'login';
+  });
+
+  const handleGuardedNavigate = useCallback(
+    (targetSection: string) => {
+      if (isSectionAllowedForRole(targetSection, currentRole)) {
+        setActiveSection(targetSection);
+      } else {
+        setActiveSection(currentRole ? currentRole : 'login');
+      }
+    },
+    [currentRole, isSectionAllowedForRole]
+  );
+
+  // Reactive Route Enforcement: immediately bounce any unauthorized route/state back to authorized home
   useEffect(() => {
-    saveToStorage(STORAGE_KEYS.OPERATOR, operator);
-    saveToStorage(STORAGE_KEYS.STUDENTS, students);
-    saveToStorage(STORAGE_KEYS.TEACHERS, teachers);
-    saveToStorage(STORAGE_KEYS.CLASSES, classes);
-    saveToStorage(STORAGE_KEYS.SUBJECTS, subjects);
-    saveToStorage(STORAGE_KEYS.QUESTIONS, questionBank);
+    const hasValidIdentity =
+      (currentRole === 'operator' && currentUser?.role === 'operator') ||
+      (currentRole === 'guru' && currentUser?.role === 'guru') ||
+      (currentRole === 'siswa' && Boolean(currentStudent));
+
+    if (currentRole && !hasValidIdentity) {
+      clearPersistedUserSession();
+      clearPersistedStudentSession();
+      setCurrentRole(null);
+      setCurrentUser(null);
+      setCurrentStudent(null);
+      setActiveSection('login');
+      return;
+    }
+
+    if (!isSectionAllowedForRole(activeSection, currentRole)) {
+      setActiveSection(currentRole ? currentRole : 'login');
+    }
+  }, [activeSection, currentRole, currentUser, currentStudent, isSectionAllowedForRole]);
+
+  // Student-safe question bank (ALL answer keys stripped so siswa never receives `correctAnswers` / `essayRubric`)
+  const studentSafeQuestionBank = useMemo(
+    () => sanitizeQuestionBankForStudent(questionBank),
+    [questionBank]
+  );
+
+  // Role-scoped persistence to localStorage:
+  // Privileged credentials & full answer-key bank are ONLY persisted during authenticated Operator/Guru sessions
+  // (NEVER dumped into localStorage on student devices).
+  useEffect(() => {
     saveToStorage(STORAGE_KEYS.EXAMS, exams);
     saveToStorage(STORAGE_KEYS.SESSIONS, sessions);
     saveToStorage(STORAGE_KEYS.SETTING, schoolSetting);
-    saveToStorage(STORAGE_KEYS.LOGS, auditLogs);
-  }, [operator, students, teachers, classes, subjects, questionBank, exams, sessions, schoolSetting, auditLogs]);
+    if (currentRole === 'operator' || currentRole === 'guru') {
+      saveToStorage(STORAGE_KEYS.OPERATOR, operator);
+      saveToStorage(STORAGE_KEYS.STUDENTS, students);
+      saveToStorage(STORAGE_KEYS.TEACHERS, teachers);
+      saveToStorage(STORAGE_KEYS.CLASSES, classes);
+      saveToStorage(STORAGE_KEYS.SUBJECTS, subjects);
+      saveToStorage(STORAGE_KEYS.QUESTIONS, questionBank);
+      saveToStorage(STORAGE_KEYS.LOGS, auditLogs);
+    }
+  }, [currentRole, operator, students, teachers, classes, subjects, questionBank, exams, sessions, schoolSetting, auditLogs]);
 
   // Active session map (only true when student genuinely has an active running exam)
   const activeSessionsMap: Record<string, boolean> = {};
@@ -1581,16 +1684,21 @@ export default function App() {
     currentRoleRef.current = role;
     currentStudentRef.current = student;
 
-    if (role === 'operator') {
-      if (account?.mustChangePassword) {
+    if (role === 'operator' && account) {
+      clearPersistedStudentSession();
+      savePersistedUserSession(account);
+      if (account.mustChangePassword) {
         setShowPasswordChangeModal(true);
       }
       setActiveSection('operator');
       handleAddAuditLog('LOGIN_OPERATOR', 'Operator berhasil login ke sistem');
-    } else if (role === 'guru') {
+    } else if (role === 'guru' && account) {
+      clearPersistedStudentSession();
+      savePersistedUserSession(account);
       setActiveSection('guru');
-      handleAddAuditLog('LOGIN_GURU', `Guru ${account?.name} berhasil login`);
+      handleAddAuditLog('LOGIN_GURU', `Guru ${account.name} berhasil login`);
     } else if (role === 'siswa' && student) {
+      clearPersistedUserSession();
       // Pick the best uncompleted/active exam for this student's class (never trapping on an already completed exam)
       const targetExam =
         pickBestExamForStudent(student, examsRef.current, sessionsRef.current) ||
@@ -1955,20 +2063,23 @@ export default function App() {
       }
     }
 
-    // Explicitly guarantee all master data & latest edits remain saved in localStorage
-    saveToStorage(STORAGE_KEYS.OPERATOR, operator);
-    saveToStorage(STORAGE_KEYS.STUDENTS, students);
-    saveToStorage(STORAGE_KEYS.TEACHERS, teachers);
-    saveToStorage(STORAGE_KEYS.CLASSES, classes);
-    saveToStorage(STORAGE_KEYS.SUBJECTS, subjects);
-    saveToStorage(STORAGE_KEYS.QUESTIONS, questionBank);
+    // Persist only role-appropriate data on logout (never dump operator/teacher/answer keys on student logout)
     saveToStorage(STORAGE_KEYS.EXAMS, exams);
     saveToStorage(STORAGE_KEYS.SESSIONS, sessionsRef.current);
     saveToStorage(STORAGE_KEYS.SETTING, schoolSetting);
-    saveToStorage(STORAGE_KEYS.LOGS, auditLogs);
+    if (currentRole === 'operator' || currentRole === 'guru') {
+      saveToStorage(STORAGE_KEYS.OPERATOR, operator);
+      saveToStorage(STORAGE_KEYS.STUDENTS, students);
+      saveToStorage(STORAGE_KEYS.TEACHERS, teachers);
+      saveToStorage(STORAGE_KEYS.CLASSES, classes);
+      saveToStorage(STORAGE_KEYS.SUBJECTS, subjects);
+      saveToStorage(STORAGE_KEYS.QUESTIONS, questionBank);
+      saveToStorage(STORAGE_KEYS.LOGS, auditLogs);
+    }
 
-    // Clear persisted student auth/exam session ONLY on explicit Logout
+    // Clear ALL persisted auth sessions (student + operator/guru) on explicit Logout
     clearPersistedStudentSession();
+    clearPersistedUserSession();
     void exitFullscreenSafely();
 
     setForcedLogoutTarget(null);
@@ -2357,18 +2468,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
-      {/* Primary Navigation */}
+      {/* Primary Navigation (Strictly Role-Gated) */}
       <Navbar
         currentRole={currentRole}
         currentUser={currentUser}
         currentStudent={currentStudent}
         activeSection={activeSection}
-        onNavigate={setActiveSection}
+        onNavigate={handleGuardedNavigate}
         onLogout={handleLogout}
       />
 
-      {/* Supabase Sync Error Alert Toast */}
-      {supabaseSyncError && (
+      {/* Supabase Sync Error Alert Toast (Operator & Guru only — NEVER shown to students) */}
+      {supabaseSyncError && activeSection !== 'siswa' && currentRole !== 'siswa' && (
         <div className="fixed top-16 left-4 right-4 sm:left-auto sm:right-4 sm:max-w-md z-[60] bg-rose-950 text-rose-50 px-4 py-3 rounded-xl shadow-2xl border-2 border-rose-500 flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
           <div className="text-xs flex-1 min-w-0">
@@ -2415,37 +2526,40 @@ export default function App() {
 
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        {/* VIEW 1: OVERVIEW & TAHAP 1 ERD / ARCHITECTURE */}
-        {activeSection === 'overview' && (
+        {/* VIEW 1: OVERVIEW & ERD ARCHITECTURE (Strictly Operator-Only) */}
+        {activeSection === 'overview' && currentRole === 'operator' && currentUser?.role === 'operator' && (
           <div className="space-y-8">
             {/* Hero Banner */}
             <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 rounded-2xl p-6 sm:p-8 text-white relative overflow-hidden shadow-lg border border-blue-800">
               <div className="max-w-2xl relative z-10 space-y-3">
                 <span className="text-xs font-semibold uppercase tracking-wider text-amber-300">
-                  Tahap 1: Fondasi Arsitektur Basis Data & Sistem CBT
+                  Arsitektur Basis Data &amp; Sistem CBT
                 </span>
                 <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white leading-tight">
                   Ujian Akhir Semester (CBT) SMP Negeri 12 Banjarbaru
                 </h1>
                 <p className="text-sm text-blue-100 leading-relaxed">
-                  Platform Computer-Based Test terintegrasi dengan validasi token dinamis 5 menit, pengacakan soal & opsi, proteksi anti-curang, dan sinkronisasi real-time untuk 92+ siswa peserta ujian.
+                  Platform Computer-Based Test terintegrasi dengan validasi token dinamis 5 menit, pengacakan soal &amp; opsi, proteksi anti-curang, dan sinkronisasi hemat kuota untuk seluruh peserta ujian.
                 </p>
-                
+
                 <div className="flex flex-wrap items-center gap-3 pt-2">
                   <button
-                    onClick={() => setActiveSection('login')}
+                    type="button"
+                    onClick={() => handleGuardedNavigate('operator')}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors cursor-pointer shadow-sm"
                   >
-                    <span>Masuk ke Portal Ujian</span>
+                    <span>Kembali ke Dashboard Operator</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                   <button
-                    onClick={() => setActiveSection('panduan')}
+                    type="button"
+                    onClick={() => handleGuardedNavigate('panduan')}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors cursor-pointer"
                   >
                     <span>Panduan &amp; SOP</span>
                   </button>
                   <button
+                    type="button"
                     onClick={handleRestoreFactoryData}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-rose-200 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800 rounded-lg transition-colors cursor-pointer"
                     title="Pulihkan data master awal SMPN 12"
@@ -2456,19 +2570,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Decorative Background Elements */}
               <div className="absolute right-0 bottom-0 top-0 w-1/3 opacity-10 pointer-events-none flex items-center justify-center">
                 <Shield className="w-96 h-96 text-white" />
               </div>
             </div>
 
-            {/* Interactive ERD & Database Schema Inspector */}
             <DatabaseSchemaViewer />
           </div>
         )}
 
-        {/* VIEW 2: LOGIN MODAL */}
-        {activeSection === 'login' && (
+        {/* VIEW 2: OFFICIAL LOGIN PORTAL (Single Entry Point) */}
+        {(activeSection === 'login' || (!currentRole && activeSection !== 'panduan')) && (
           <LoginModal
             onLoginSuccess={handleLoginSuccess}
             students={students}
@@ -2477,12 +2589,12 @@ export default function App() {
             activeSessions={activeSessionsMap}
             sessions={sessions}
             schoolSetting={schoolSetting}
-            onOpenGuide={() => setActiveSection('panduan')}
+            onOpenGuide={() => handleGuardedNavigate('panduan')}
           />
         )}
 
-        {/* VIEW 3: OPERATOR DASHBOARD */}
-        {activeSection === 'operator' && (
+        {/* VIEW 3: OPERATOR DASHBOARD (Strictly Authenticated Operator Only) */}
+        {activeSection === 'operator' && currentRole === 'operator' && currentUser?.role === 'operator' && (
           <OperatorDashboard
             students={students}
             onUpdateStudents={handleUpdateStudents}
@@ -2518,10 +2630,10 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 4: GURU DASHBOARD */}
-        {activeSection === 'guru' && (
+        {/* VIEW 4: GURU DASHBOARD (Strictly Authenticated Guru Only — Zero fallback to teachers[0]) */}
+        {activeSection === 'guru' && currentRole === 'guru' && currentUser?.role === 'guru' && (
           <GuruDashboard
-            teacher={currentUser || teachers[0]}
+            teacher={currentUser}
             questionBank={questionBank}
             onUpdateQuestionBank={handleUpdateQuestionBank}
             exams={exams}
@@ -2538,18 +2650,39 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 5: SISWA EXAM VIEW */}
-        {activeSection === 'siswa' && (
+        {/* VIEW 5: SISWA EXAM VIEW (Strictly Authenticated Siswa Only — Receives Sanitized Question Bank Without Answer Keys) */}
+        {activeSection === 'siswa' && currentRole === 'siswa' && currentStudent && (
           <SiswaExamView
-            student={currentStudent || students[0]}
+            student={currentStudent}
             exam={currentExam}
             availableExams={studentAvailableExams}
             studentSessions={currentStudentAllSessions}
             onSelectExam={handleStudentSelectExam}
             onReturnToScheduleList={handleReturnToScheduleList}
-            questionBank={questionBank}
+            questionBank={studentSafeQuestionBank}
             session={currentStudentSession}
             onUpdateSession={handleUpdateStudentSession}
+            onSubmitStudentExam={async ({
+              session: submittedSnapshot,
+              exam: targetExam,
+              forcedStatus,
+              customLockReason,
+              keepLocked,
+              floatingWindowCount,
+              onRetryStatus,
+            }) => {
+              const authoritativeQuestions = getQuestionsForStudentExam(currentStudent, targetExam);
+              return submitExamToSupabase({
+                session: submittedSnapshot,
+                questions: authoritativeQuestions,
+                exam: targetExam,
+                forcedStatus,
+                customLockReason,
+                keepLocked,
+                floatingWindowCount,
+                onRetryStatus,
+              });
+            }}
             onRecordViolation={handleRecordViolation}
             schoolSetting={schoolSetting}
             onExitExam={handleLogout}
@@ -2575,8 +2708,8 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 6: GUIDES & DEPLOYMENT */}
-        {activeSection === 'panduan' && (
+        {/* VIEW 6: GUIDES & SOP (Blocked during active student role to keep siswa confined to exam view) */}
+        {activeSection === 'panduan' && currentRole !== 'siswa' && (
           <SecurityAndDeployGuide />
         )}
       </main>
