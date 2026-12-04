@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
   Clock, 
   Maximize, 
@@ -43,6 +43,7 @@ import { ImageZoomModal } from '../common/ImageZoomModal';
 import { ExamRulesModal } from './ExamRulesModal';
 import { isQuestionMatchingClass, isExamMatchingStudentClass } from '../../utils/classGroups';
 import { formatPointsDisplay, isEssayQuestion, roundScore2 } from '../../utils/questionWeighting';
+import { buildShuffledExamQuestions, getDisplayOptionLetter } from '../../utils/examShuffle';
 import { fetchServerData } from '../../utils/apiSync';
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
@@ -1275,12 +1276,34 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   const scheduleCheck = validateExamSchedule(exam, nowTime);
 
   // STRICT: Questions MUST belong to this exam's subject AND the student's specific class/grade.
-  // Sourced directly from questions uploaded/maintained by teachers and operators in the centralized question bank.
-  const questions = questionBank.questions.filter(q => {
-    const matchSubject = !exam.subjectId || q.subjectId === exam.subjectId || (exam.questionBankId && q.bankId === exam.questionBankId);
-    const matchClass = isQuestionMatchingClass(q.classId, q.grade, student.classId);
-    return matchSubject && matchClass;
-  });
+  // Deterministically shuffled (Fisher-Yates) per Student NISN/ID + Exam ID + Schedule Shuffle Salt:
+  // - Full question-order shuffling (Objective group shuffled, then Essay group shuffled)
+  // - Full PG / PG Kompleks option shuffling (display labels A..E sequential, stored values use original opt.id)
+  // - Full Menjodohkan right-column & left-statement shuffling per student
+  const questions = useMemo(() => {
+    const eligible = questionBank.questions.filter(q => {
+      const matchSubject = !exam.subjectId || q.subjectId === exam.subjectId || (exam.questionBankId && q.bankId === exam.questionBankId);
+      const matchClass = isQuestionMatchingClass(q.classId, q.grade, student.classId);
+      return matchSubject && matchClass;
+    });
+    return buildShuffledExamQuestions({
+      rawQuestions: eligible,
+      studentKey: student.nis || student.id,
+      exam,
+    });
+  }, [
+    questionBank.questions,
+    exam.id,
+    exam.subjectId,
+    exam.questionBankId,
+    exam.randomizeQuestions,
+    exam.randomizeOptions,
+    exam.shuffleSalt,
+    exam.token,
+    student.classId,
+    student.nis,
+    student.id,
+  ]);
 
   const currentQ = questions[currentQuestionIndex] || questions[0];
 
@@ -4635,7 +4658,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                 >
                   <img
                     src={currentQ.imageUrl}
-                    alt={`Gambar Soal No. ${currentQ.number}`}
+                    alt={`Gambar Soal Nomor ${currentQuestionIndex + 1}`}
                     loading="eager"
                     draggable={false}
                     onContextMenu={e => e.preventDefault()}
@@ -4653,14 +4676,15 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
           {/* Answer Options */}
           <div className="space-y-3 pt-2">
-            {/* Multiple Choice (PG) */}
+            {/* Multiple Choice (PG) — Shuffled per student with sequential A-E labels; stores original opt.id */}
             {currentQ.type === 'pg' && (
               <div className="space-y-2">
-                {currentQ.options.map(opt => {
+                {currentQ.options.map((opt, optIdx) => {
                   const isSelected = studentAns === opt.id;
+                  const shownLetter = opt.displayLabel || getDisplayOptionLetter(optIdx);
                   return (
                     <div
-                      key={opt.id}
+                      key={`${currentQ.id}-opt-${optIdx}`}
                       role="button"
                       tabIndex={0}
                       onClick={() => handleSelectOption(currentQ.id, opt.id)}
@@ -4679,14 +4703,14 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                       <span className={`w-7 h-7 rounded-lg flex items-center justify-center font-bold font-mono text-xs shrink-0 ${
                         isSelected ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700'
                       }`}>
-                        {opt.id}
+                        {shownLetter}
                       </span>
                       <div className="min-w-0 flex-1 overflow-x-auto space-y-2">
                         {opt.imageUrl && (
                           <div className="flex flex-wrap items-end gap-2">
                             <img
                               src={opt.imageUrl}
-                              alt={`Gambar Opsi ${opt.id}`}
+                              alt={`Gambar Opsi ${shownLetter}`}
                               draggable={false}
                               onContextMenu={e => e.preventDefault()}
                               className="object-contain max-h-40 w-auto max-w-full rounded-lg border border-slate-200 bg-white select-none"
@@ -4697,11 +4721,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                                 e.stopPropagation();
                                 setZoomedImage({
                                   src: opt.imageUrl!,
-                                  caption: `Gambar Opsi ${opt.id} — Soal Nomor ${currentQuestionIndex + 1}`,
+                                  caption: `Gambar Opsi ${shownLetter} — Soal Nomor ${currentQuestionIndex + 1}`,
                                 });
                               }}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-700 hover:text-blue-700 border border-slate-200 text-[10px] font-semibold transition-colors cursor-zoom-in shrink-0"
-                              title={`Perbesar gambar opsi ${opt.id}`}
+                              title={`Perbesar gambar opsi ${shownLetter}`}
                             >
                               <ZoomIn className="w-3 h-3" />
                               <span>Perbesar</span>
@@ -4716,18 +4740,19 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
               </div>
             )}
 
-            {/* Multiple Choice Complex (PG Kompleks) */}
+            {/* Multiple Choice Complex (PG Kompleks) — Shuffled per student with sequential A-E labels; stores original opt.id */}
             {currentQ.type === 'pg_kompleks' && (
               <div className="space-y-2">
                 <p className="text-xs text-blue-700 font-medium">
                   * Anda dapat memilih lebih dari satu jawaban yang benar:
                 </p>
-                {currentQ.options.map(opt => {
+                {currentQ.options.map((opt, optIdx) => {
                   const selectedList = Array.isArray(studentAns) ? studentAns : [];
                   const isSelected = selectedList.includes(opt.id);
+                  const shownLetter = opt.displayLabel || getDisplayOptionLetter(optIdx);
                   return (
                     <div
-                      key={opt.id}
+                      key={`${currentQ.id}-opt-${optIdx}`}
                       role="button"
                       tabIndex={0}
                       onClick={() => handleToggleComplexOption(currentQ.id, opt.id)}
@@ -4749,13 +4774,13 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                         readOnly
                         className="w-4 h-4 mt-0.5 rounded text-blue-600 shrink-0 pointer-events-none"
                       />
-                      <span className="font-bold font-mono text-slate-700 shrink-0">{opt.id}.</span>
+                      <span className="font-bold font-mono text-slate-700 shrink-0">{shownLetter}.</span>
                       <div className="min-w-0 flex-1 overflow-x-auto space-y-2">
                         {opt.imageUrl && (
                           <div className="flex flex-wrap items-end gap-2">
                             <img
                               src={opt.imageUrl}
-                              alt={`Gambar Opsi ${opt.id}`}
+                              alt={`Gambar Opsi ${shownLetter}`}
                               draggable={false}
                               onContextMenu={e => e.preventDefault()}
                               className="object-contain max-h-40 w-auto max-w-full rounded-lg border border-slate-200 bg-white select-none"
@@ -4766,11 +4791,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
                                 e.stopPropagation();
                                 setZoomedImage({
                                   src: opt.imageUrl!,
-                                  caption: `Gambar Opsi ${opt.id} — Soal Nomor ${currentQuestionIndex + 1}`,
+                                  caption: `Gambar Opsi ${shownLetter} — Soal Nomor ${currentQuestionIndex + 1}`,
                                 });
                               }}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-700 hover:text-blue-700 border border-slate-200 text-[10px] font-semibold transition-colors cursor-zoom-in shrink-0"
-                              title={`Perbesar gambar opsi ${opt.id}`}
+                              title={`Perbesar gambar opsi ${shownLetter}`}
                             >
                               <ZoomIn className="w-3 h-3" />
                               <span>Perbesar</span>

@@ -51,6 +51,7 @@ import {
   savePersistedUserSession,
   clearPersistedUserSession,
   sanitizeQuestionBankForStudent,
+  purgeSensitiveQuestionCachesForStudent,
   clearExamIntegrityAgreement
 } from './utils/dataSync';
 import { 
@@ -150,13 +151,9 @@ export default function App() {
     }
     return reconcileOfficialTeachersAndSubjects(loadedTeachers, loaded).subjects;
   });
-  const [questionBank, setQuestionBank] = useState<QuestionBank>(() => {
-    const loaded = loadFromStorage<QuestionBank | null>(STORAGE_KEYS.QUESTIONS, null);
-    const loadedExams = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
-    if (!loaded || !Array.isArray(loaded.questions)) {
-      return INITIAL_QUESTION_BANK;
-    }
-    const mathReconciled = reconcileOfficialMathQuestions(loaded, loadedExams);
+  const buildReconciledFullQuestionBank = (baseBank: QuestionBank | null, loadedExamsList: ExamSchedule[] | null) => {
+    const sourceBank = baseBank && Array.isArray(baseBank.questions) ? baseBank : INITIAL_QUESTION_BANK;
+    const mathReconciled = reconcileOfficialMathQuestions(sourceBank, loadedExamsList);
     const grade7Reconciled = reconcileOfficialGrade7Banks(
       mathReconciled.questionBank,
       mathReconciled.exams
@@ -180,19 +177,50 @@ export default function App() {
     const weightsReconciled = reconcileWeightedQuestionBank(
       infPrakaryaReconciled.questionBank
     );
-    if (
+    const migrated =
       mathReconciled.migrated ||
       grade7Reconciled.migrated ||
       grade8Reconciled.migrated ||
       grade9Reconciled.migrated ||
       paiBtqPjokIpa9Reconciled.migrated ||
       infPrakaryaReconciled.migrated ||
-      weightsReconciled.migrated
-    ) {
-      saveToStorage(STORAGE_KEYS.QUESTIONS, weightsReconciled.questionBank);
-      saveToStorage(STORAGE_KEYS.EXAMS, infPrakaryaReconciled.exams);
+      weightsReconciled.migrated;
+    return {
+      questionBank: weightsReconciled.questionBank,
+      exams: infPrakaryaReconciled.exams,
+      migrated,
+    };
+  };
+
+  const [questionBank, setQuestionBank] = useState<QuestionBank>(() => {
+    const persistedUser = loadPersistedUserSession();
+    const startsPrivileged = Boolean(
+      persistedUser && (persistedUser.role === 'operator' || persistedUser.role === 'guru')
+    );
+    const loadedExams = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
+
+    if (!startsPrivileged) {
+      // Anti-Inspect Element: NEVER keep raw answer keys in React state or localStorage on login/student devices
+      purgeSensitiveQuestionCachesForStudent();
+      const loadedSafe = loadFromStorage<QuestionBank | null>(STORAGE_KEYS.QUESTIONS_STUDENT, null);
+      const base = loadedSafe && Array.isArray(loadedSafe.questions) && loadedSafe.questions.length > 0
+        ? loadedSafe
+        : INITIAL_QUESTION_BANK;
+      const safeBank = sanitizeQuestionBankForStudent(base);
+      saveToStorage(STORAGE_KEYS.QUESTIONS_STUDENT, safeBank);
+      return safeBank;
     }
-    return weightsReconciled.questionBank;
+
+    const loaded = loadFromStorage<QuestionBank | null>(STORAGE_KEYS.QUESTIONS, null);
+    if (!loaded || !Array.isArray(loaded.questions)) {
+      return INITIAL_QUESTION_BANK;
+    }
+    const reconciled = buildReconciledFullQuestionBank(loaded, loadedExams);
+    if (reconciled.migrated) {
+      saveToStorage(STORAGE_KEYS.QUESTIONS, reconciled.questionBank);
+      saveToStorage(STORAGE_KEYS.EXAMS, reconciled.exams);
+    }
+    return reconciled.questionBank;
   });
   const [exams, setExams] = useState<ExamSchedule[]>(() => {
     const loaded = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
@@ -367,6 +395,19 @@ export default function App() {
 
   const getQuestionsForStudentExam = (student: Student, targetExam: ExamSchedule) => {
     return questionBank.questions.filter(q => {
+      const matchSubject =
+        !targetExam.subjectId ||
+        q.subjectId === targetExam.subjectId ||
+        (targetExam.questionBankId && q.bankId === targetExam.questionBankId);
+      const matchClass = isQuestionMatchingClass(q.classId, q.grade, student.classId);
+      return matchSubject && matchClass;
+    });
+  };
+
+  // Transient, isolated static-bank key lookup invoked ONLY inside `submitExamToSupabase`
+  // when a built-in question is not yet mirrored in Supabase `cbt_questions` (never stored in React state/localStorage).
+  const getFallbackAuthoritativeQuestionsForSubmit = (student: Student, targetExam: ExamSchedule) => {
+    return INITIAL_QUESTION_BANK.questions.filter(q => {
       const matchSubject =
         !targetExam.subjectId ||
         q.subjectId === targetExam.subjectId ||
@@ -651,7 +692,10 @@ export default function App() {
         ? fetchExamSchedulesFromSupabase({ forceRefresh: false })
         : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
       isSupabaseConfigured
-        ? fetchQuestionsFromSupabase({ forceRefresh: false })
+        ? fetchQuestionsFromSupabase({
+            forceRefresh: false,
+            studentMode: !shouldFetchFullSchoolData,
+          })
         : Promise.resolve({ questions: null, error: undefined as string | undefined, tableMissing: false }),
     ]).then(([serverRes, supSessionsRes, supLogsRes, supSchedulesRes, supQuestionsRes]) => {
       let currentStudentsList = studentsRef.current;
@@ -723,24 +767,39 @@ export default function App() {
         if (!isSupabaseConfigured && Array.isArray(d.sessions)) {
           baseSessions = d.sessions;
         }
+        const isCurrentlyPrivileged =
+          currentRoleRef.current === 'operator' || currentRoleRef.current === 'guru';
         if (d.questionBank) {
-          nextQuestionBank = serverWeightsReconciled.questionBank;
-          setQuestionBank(serverWeightsReconciled.questionBank);
-          questionBankRef.current = serverWeightsReconciled.questionBank;
+          const resolvedBank = isCurrentlyPrivileged
+            ? serverWeightsReconciled.questionBank
+            : sanitizeQuestionBankForStudent(serverWeightsReconciled.questionBank);
+          nextQuestionBank = resolvedBank;
+          setQuestionBank(resolvedBank);
+          questionBankRef.current = resolvedBank;
         }
         if (Array.isArray(d.auditLogs)) setAuditLogs(d.auditLogs);
       }
 
       // Overlay Supabase cbt_questions (with compressed question & option images and custom manual points)
       if (isSupabaseConfigured && supQuestionsRes.questions && supQuestionsRes.questions.length > 0) {
-        const mergedBank: QuestionBank = {
+        const isCurrentlyPrivileged =
+          currentRoleRef.current === 'operator' || currentRoleRef.current === 'guru';
+        const mergedRaw: QuestionBank = {
           ...mergeRemoteQuestionsIntoBank(nextQuestionBank, supQuestionsRes.questions),
           weightSchemaVersion: 2
         };
+        const mergedBank = isCurrentlyPrivileged
+          ? mergedRaw
+          : sanitizeQuestionBankForStudent(mergedRaw);
         nextQuestionBank = mergedBank;
         questionBankRef.current = mergedBank;
         setQuestionBank(mergedBank);
-        saveToStorage(STORAGE_KEYS.QUESTIONS, mergedBank);
+        if (isCurrentlyPrivileged) {
+          saveToStorage(STORAGE_KEYS.QUESTIONS, mergedBank);
+        } else {
+          purgeSensitiveQuestionCachesForStudent();
+          saveToStorage(STORAGE_KEYS.QUESTIONS_STUDENT, mergedBank);
+        }
       }
 
       if (isSupabaseConfigured && supSessionsRes.error) {
@@ -1130,10 +1189,15 @@ export default function App() {
             });
           }
           if (d.questionBank) {
-            const syncedPolled: QuestionBank = {
+            const isCurrentlyPrivileged =
+              currentRoleRef.current === 'operator' || currentRoleRef.current === 'guru';
+            const syncedPolledRaw: QuestionBank = {
               ...d.questionBank,
               weightSchemaVersion: d.questionBank.weightSchemaVersion ?? 2
             };
+            const syncedPolled = isCurrentlyPrivileged
+              ? syncedPolledRaw
+              : sanitizeQuestionBankForStudent(syncedPolledRaw);
             questionBankRef.current = syncedPolled;
             setQuestionBank(syncedPolled);
           }
@@ -1227,8 +1291,11 @@ export default function App() {
       saveToStorage(STORAGE_KEYS.SUBJECTS, subjects);
       saveToStorage(STORAGE_KEYS.QUESTIONS, questionBank);
       saveToStorage(STORAGE_KEYS.LOGS, auditLogs);
+    } else {
+      purgeSensitiveQuestionCachesForStudent();
+      saveToStorage(STORAGE_KEYS.QUESTIONS_STUDENT, studentSafeQuestionBank);
     }
-  }, [currentRole, operator, students, teachers, classes, subjects, questionBank, exams, sessions, schoolSetting, auditLogs]);
+  }, [currentRole, operator, students, teachers, classes, subjects, questionBank, studentSafeQuestionBank, exams, sessions, schoolSetting, auditLogs]);
 
   // Active session map (only true when student genuinely has an active running exam)
   const activeSessionsMap: Record<string, boolean> = {};
@@ -1780,6 +1847,32 @@ export default function App() {
     currentRoleRef.current = role;
     currentStudentRef.current = student;
 
+    const hydrateFullQuestionBankForPrivilegedRole = () => {
+      const storedFull = loadFromStorage<QuestionBank | null>(STORAGE_KEYS.QUESTIONS, null);
+      const reconciledFull = buildReconciledFullQuestionBank(storedFull, examsRef.current);
+      questionBankRef.current = reconciledFull.questionBank;
+      setQuestionBank(reconciledFull.questionBank);
+      saveToStorage(STORAGE_KEYS.QUESTIONS, reconciledFull.questionBank);
+
+      if (isSupabaseConfigured) {
+        void fetchQuestionsFromSupabase({ forceRefresh: false, studentMode: false }).then(res => {
+          if (
+            res.questions &&
+            res.questions.length > 0 &&
+            (currentRoleRef.current === 'operator' || currentRoleRef.current === 'guru')
+          ) {
+            const mergedFull: QuestionBank = {
+              ...mergeRemoteQuestionsIntoBank(questionBankRef.current, res.questions),
+              weightSchemaVersion: 2,
+            };
+            questionBankRef.current = mergedFull;
+            setQuestionBank(mergedFull);
+            saveToStorage(STORAGE_KEYS.QUESTIONS, mergedFull);
+          }
+        });
+      }
+    };
+
     if (role === 'operator' && account) {
       const normalizedOperator = reconcileOfficialOperator(account).operator;
       setOperator(normalizedOperator);
@@ -1787,6 +1880,7 @@ export default function App() {
       saveToStorage(STORAGE_KEYS.OPERATOR, normalizedOperator);
       clearPersistedStudentSession();
       savePersistedUserSession(normalizedOperator);
+      hydrateFullQuestionBankForPrivilegedRole();
       if (normalizedOperator.mustChangePassword) {
         setShowPasswordChangeModal(true);
       }
@@ -1795,10 +1889,17 @@ export default function App() {
     } else if (role === 'guru' && account) {
       clearPersistedStudentSession();
       savePersistedUserSession(account);
+      hydrateFullQuestionBankForPrivilegedRole();
       setActiveSection('guru');
       handleAddAuditLog('LOGIN_GURU', `Guru ${account.name} berhasil login`);
     } else if (role === 'siswa' && student) {
       clearPersistedUserSession();
+      // Anti-Inspect Element: immediately purge any answer keys from React state & localStorage on student login
+      purgeSensitiveQuestionCachesForStudent();
+      const safeForStudent = sanitizeQuestionBankForStudent(questionBankRef.current);
+      questionBankRef.current = safeForStudent;
+      setQuestionBank(safeForStudent);
+      saveToStorage(STORAGE_KEYS.QUESTIONS_STUDENT, safeForStudent);
       // Pick the best uncompleted/active exam for this student's class (never trapping on an already completed exam)
       const targetExam =
         pickBestExamForStudent(student, examsRef.current, sessionsRef.current) ||
@@ -2045,6 +2146,8 @@ export default function App() {
               exam: bestExam,
               forcedStatus: 'completed',
               customLockReason: autoReason,
+              resolveFallbackKeyedQuestions: () =>
+                getFallbackAuthoritativeQuestionsForSubmit(student, bestExam),
             });
             const mergedAuto = reconcileSessionsWithStudents(
               studentsRef.current,
@@ -2219,6 +2322,10 @@ export default function App() {
     setForcedLogoutTarget(null);
     setIsProcessingForcedLogout(false);
     setOperatorResumeNotice(null);
+    // Strip answer keys from in-memory React state immediately upon returning to login screen
+    const sanitizedOnLogout = sanitizeQuestionBankForStudent(questionBankRef.current);
+    questionBankRef.current = sanitizedOnLogout;
+    setQuestionBank(sanitizedOnLogout);
     currentRoleRef.current = null;
     currentStudentRef.current = null;
     setCurrentRole(null);
@@ -2810,16 +2917,18 @@ export default function App() {
               floatingWindowCount,
               onRetryStatus,
             }) => {
-              const authoritativeQuestions = getQuestionsForStudentExam(currentStudent, targetExam);
+              const studentExamQuestions = getQuestionsForStudentExam(currentStudent, targetExam);
               return submitExamToSupabase({
                 session: submittedSnapshot,
-                questions: authoritativeQuestions,
+                questions: studentExamQuestions,
                 exam: targetExam,
                 forcedStatus,
                 customLockReason,
                 keepLocked,
                 floatingWindowCount,
                 onRetryStatus,
+                resolveFallbackKeyedQuestions: () =>
+                  getFallbackAuthoritativeQuestionsForSubmit(currentStudent, targetExam),
               });
             }}
             onRecordViolation={handleRecordViolation}

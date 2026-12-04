@@ -86,6 +86,7 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
       status,
       tokenRequired: true,
       token: initialExam?.token,
+      shuffleSalt: initialExam?.shuffleSalt,
       isActive,
       updatedAt: new Date().toISOString()
     };

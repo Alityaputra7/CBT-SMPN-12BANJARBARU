@@ -9,6 +9,7 @@ export const STORAGE_KEYS = {
   CLASSES: `${STORAGE_KEY_PREFIX}CLASSES`,
   SUBJECTS: `${STORAGE_KEY_PREFIX}SUBJECTS`,
   QUESTIONS: `${STORAGE_KEY_PREFIX}QUESTIONS`,
+  QUESTIONS_STUDENT: `${STORAGE_KEY_PREFIX}QUESTIONS_SAFE`,
   EXAMS: `${STORAGE_KEY_PREFIX}EXAMS`,
   SESSIONS: `${STORAGE_KEY_PREFIX}SESSIONS`,
   SETTING: `${STORAGE_KEY_PREFIX}SETTING`,
@@ -240,55 +241,96 @@ export function clearPersistedUserSession(): void {
 }
 
 /**
- * Strips all answer keys (`correctAnswers`, `correctAnswerText`, `essayRubric`,
- * `options[].isCorrect`, `matchingPairs[].rightText`, `statements[].correctAnswer`)
- * before passing questions to the student exam UI (`SiswaExamView`).
+ * Strictly strips ALL answer-key and explanation fields (`correctAnswer`, `correctAnswers`,
+ * `correctAnswerText`, `essayRubric`, `kunci`, `pembahasan`, `options[].isCorrect`,
+ * `matchingPairs[].rightText`, `matchingPairs[].rightImageUrl`, `statements[].correctAnswer`)
+ * using an explicit allowlist so students cannot view keys via React DevTools or localStorage.
+ */
+export function sanitizeQuestionForStudent(q: QuestionBank['questions'][number]): QuestionBank['questions'][number] {
+  const safeOptions = (q.options || []).map(opt => ({
+    id: opt.id,
+    text: opt.text,
+    ...(opt.imageUrl ? { imageUrl: opt.imageUrl } : {}),
+  }));
+
+  let safeMatchingPairs: QuestionBank['questions'][number]['matchingPairs'] = undefined;
+  let safeMatchingRightOptions: string[] | undefined =
+    Array.isArray(q.matchingRightOptions) && q.matchingRightOptions.length > 0
+      ? [...q.matchingRightOptions]
+      : undefined;
+
+  if (Array.isArray(q.matchingPairs) && q.matchingPairs.length > 0) {
+    if (!safeMatchingRightOptions || safeMatchingRightOptions.length === 0) {
+      // Canonical alphabetical sort before per-student Fisher-Yates shuffle so pair order NEVER leaks
+      safeMatchingRightOptions = Array.from(
+        new Set(q.matchingPairs.map(m => m.rightText).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, 'id-ID'));
+    }
+    safeMatchingPairs = q.matchingPairs.map(pair => ({
+      id: pair.id,
+      leftText: pair.leftText,
+      rightText: '',
+      ...(pair.leftImageUrl ? { leftImageUrl: pair.leftImageUrl } : {}),
+    }));
+  }
+
+  const safeStatements = Array.isArray(q.statements) && q.statements.length > 0
+    ? q.statements.map(st => ({
+        id: st.id,
+        text: st.text,
+      })) as unknown as QuestionBank['questions'][number]['statements']
+    : undefined;
+
+  return {
+    id: q.id,
+    bankId: q.bankId,
+    ...(q.subjectId ? { subjectId: q.subjectId } : {}),
+    ...(q.classId ? { classId: q.classId } : {}),
+    ...(q.grade ? { grade: q.grade } : {}),
+    number: q.number,
+    type: q.type,
+    prompt: q.prompt,
+    ...(q.imageUrl ? { imageUrl: q.imageUrl } : {}),
+    options: safeOptions,
+    ...(safeMatchingPairs ? { matchingPairs: safeMatchingPairs } : {}),
+    ...(safeMatchingRightOptions ? { matchingRightOptions: safeMatchingRightOptions } : {}),
+    ...(safeStatements ? { statements: safeStatements } : {}),
+    points: q.points,
+    ...(q.difficulty ? { difficulty: q.difficulty } : {}),
+  };
+}
+
+/**
+ * Strips all answer keys from a QuestionBank before storing in student React state or localStorage.
  */
 export function sanitizeQuestionBankForStudent(bank: QuestionBank): QuestionBank {
   return {
-    ...bank,
-    questions: (bank.questions || []).map(q => {
-      const safeOptions = (q.options || []).map(opt => ({
-        id: opt.id,
-        text: opt.text,
-        ...(opt.imageUrl ? { imageUrl: opt.imageUrl } : {}),
-      }));
-
-      let safeMatchingPairs = q.matchingPairs;
-      let safeMatchingRightOptions = q.matchingRightOptions;
-      if (q.matchingPairs && q.matchingPairs.length > 0) {
-        if (!safeMatchingRightOptions || safeMatchingRightOptions.length === 0) {
-          // Sort choices alphabetically so option order never leaks pair correspondence
-          safeMatchingRightOptions = Array.from(
-            new Set(q.matchingPairs.map(m => m.rightText).filter(Boolean))
-          ).sort((a, b) => a.localeCompare(b, 'id-ID'));
-        }
-        safeMatchingPairs = q.matchingPairs.map(pair => ({
-          id: pair.id,
-          leftText: pair.leftText,
-          rightText: '',
-          ...(pair.leftImageUrl ? { leftImageUrl: pair.leftImageUrl } : {}),
-        }));
-      }
-
-      const safeStatements = q.statements?.map(st => ({
-        id: st.id,
-        text: st.text,
-        correctAnswer: '' as unknown as 'BENAR' | 'SALAH',
-      }));
-
-      return {
-        ...q,
-        options: safeOptions,
-        matchingPairs: safeMatchingPairs,
-        matchingRightOptions: safeMatchingRightOptions,
-        statements: safeStatements,
-        correctAnswers: undefined,
-        correctAnswerText: undefined,
-        essayRubric: undefined,
-      };
-    }),
+    id: bank.id,
+    subjectId: bank.subjectId,
+    subjectName: bank.subjectName,
+    grade: bank.grade,
+    title: bank.title,
+    teacherId: bank.teacherId,
+    teacherName: bank.teacherName,
+    totalQuestions: bank.totalQuestions,
+    ...(bank.packageScoringModes ? { packageScoringModes: bank.packageScoringModes } : {}),
+    ...(bank.weightSchemaVersion ? { weightSchemaVersion: bank.weightSchemaVersion } : {}),
+    questions: (bank.questions || []).map(sanitizeQuestionForStudent),
   };
+}
+
+/**
+ * Removes any privileged teacher/operator question-bank caches (containing answer keys)
+ * from localStorage on student devices so Inspect Element / Application Storage shows zero keys.
+ */
+export function purgeSensitiveQuestionCachesForStudent(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.QUESTIONS);
+    localStorage.removeItem('cbt_cache_questions_v1');
+    localStorage.removeItem('cbt_supabase_cache_questions_v1');
+  } catch {
+    // ignore storage errors
+  }
 }
 
 const buildIntegrityKey = (studentNis: string, examId: string): string =>

@@ -13,6 +13,14 @@ import { supabase, isSupabaseConfigured, supabaseConfigError } from '../lib/supa
 import { calculateProvisionalScore } from '../utils/sessionDevice';
 import { syncSingleSession } from '../utils/apiSync';
 import {
+  purgeSensitiveQuestionCachesForStudent,
+  sanitizeQuestionForStudent,
+} from '../utils/dataSync';
+import {
+  generateExamShuffleSalt,
+  resolveExamShuffleSalt,
+} from '../utils/examShuffle';
+import {
   OFFICIAL_OPERATOR_EMAIL,
   OFFICIAL_OPERATOR_FULL_NAME,
   OFFICIAL_OPERATOR_ID,
@@ -757,13 +765,23 @@ const SESSION_FULL_COLUMNS = `${SESSION_MONITOR_COLUMNS},answers_json`;
 const VIOLATION_LOG_COLUMNS =
   'id,session_id,student_id,student_name,nis,class_name,exam_id,exam_title,violation_type,description,violation_number,action_taken,created_at';
 
-const EXAM_SCHEDULE_COLUMNS =
+const EXAM_SCHEDULE_COLUMNS_BASE =
   'id,exam_title,subject_id,subject_name,class_ids,class_names,scheduled_date,start_time,end_time,duration_minutes,kkm,token,token_required,randomize_questions,randomize_options,question_bank_id,total_questions,status,is_active,updated_at';
+const EXAM_SCHEDULE_COLUMNS_WITH_SALT = `${EXAM_SCHEDULE_COLUMNS_BASE},shuffle_salt`;
 
 const QUESTION_COLUMNS =
   'id,bank_id,number,type,subject_id,class_id,grade,prompt,image_url,option_images,options_json,matching_pairs_json,matching_right_options_json,statements_json,correct_answers_json,correct_answer_text,essay_rubric,points,difficulty,updated_at';
 
+// Student-safe projection: strictly OMITS `correct_answers_json`, `correct_answer_text`, and `essay_rubric` at SQL level
+const QUESTION_STUDENT_COLUMNS =
+  'id,bank_id,number,type,subject_id,class_id,grade,prompt,image_url,option_images,options_json,matching_pairs_json,matching_right_options_json,statements_json,points,difficulty,updated_at';
+
+// Isolated tiny projection fetched strictly on final `submitExam` for authoritative scoring (NEVER stored in state/localStorage)
+const QUESTION_SCORING_COLUMNS =
+  'id,type,subject_id,class_id,grade,points,correct_answers_json,correct_answer_text,matching_pairs_json,statements_json';
+
 let floatingWindowColumnUnavailable = false;
+let shuffleSaltColumnUnavailable = false;
 
 function getSessionSelectColumns(includeAnswers: boolean): string {
   if (floatingWindowColumnUnavailable) {
@@ -772,9 +790,25 @@ function getSessionSelectColumns(includeAnswers: boolean): string {
   return includeAnswers ? SESSION_FULL_COLUMNS : SESSION_MONITOR_COLUMNS;
 }
 
+function getExamScheduleSelectColumns(): string {
+  return shuffleSaltColumnUnavailable
+    ? EXAM_SCHEDULE_COLUMNS_BASE
+    : EXAM_SCHEDULE_COLUMNS_WITH_SALT;
+}
+
+function isMissingShuffleSaltColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    (err.code === 'PGRST204' || err.code === '42703' || msg.includes('column')) &&
+    msg.includes('shuffle_salt')
+  );
+}
+
 // Versioned + timestamped localStorage cache for Schedules & Questions (prevents repeated SELECT queries on reload/menu switches)
 const SCHEDULES_CACHE_STORAGE_KEY = 'cbt_supabase_cache_schedules_v1';
 const QUESTIONS_CACHE_STORAGE_KEY = 'cbt_supabase_cache_questions_v1';
+const QUESTIONS_STUDENT_CACHE_STORAGE_KEY = 'cbt_supabase_cache_questions_student_v1';
 const CACHE_SCHEMA_VERSION = 2;
 const DEFAULT_STATIC_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours (persists across full exam day)
 
@@ -830,6 +864,7 @@ export function invalidateQuestionsCache(): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(QUESTIONS_CACHE_STORAGE_KEY);
+      window.localStorage.removeItem(QUESTIONS_STUDENT_CACHE_STORAGE_KEY);
     }
   } catch {
     // Ignore
@@ -1264,6 +1299,111 @@ export async function flushAllPendingBackgroundQueues(options?: {
  * - Automatic retry up to 4 attempts with exponential backoff (1s, 2s, 4s) on transient network errors
  * - Automatic offline queue fallback (`cbt_pending_submissions`) if all 4 retries fail
  */
+/**
+ * Checks whether a question array contains authoritative answer keys (vs student-stripped questions).
+ */
+function questionsContainAnswerKeys(questions: Question[]): boolean {
+  return questions.some(q => {
+    const t = String(q.type || '').toLowerCase().trim();
+    if (t === 'uraian' || t === 'essay') return false;
+    if (Array.isArray(q.correctAnswers) && q.correctAnswers.length > 0) return true;
+    if (typeof q.correctAnswerText === 'string' && q.correctAnswerText.trim().length > 0) return true;
+    if (Array.isArray(q.matchingPairs) && q.matchingPairs.some(p => Boolean(p.rightText?.trim()))) return true;
+    if (Array.isArray(q.statements) && q.statements.some(st => st.correctAnswer === 'BENAR' || st.correctAnswer === 'SALAH')) {
+      return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Isolated submit-time answer-key resolver:
+ * Fetches ONLY lightweight scoring columns (`QUESTION_SCORING_COLUMNS`) for this exam's subject
+ * directly from Supabase `cbt_questions` inside a transient function scope (NEVER written to React state
+ * or localStorage), and merges them with optional fallback static bank keys so `scorePg` & `finalScore`
+ * are 100% accurate even though student client state has zero answer keys.
+ */
+async function resolveAuthoritativeQuestionsForSubmit(
+  studentQuestions: Question[],
+  exam: ExamSchedule,
+  resolveFallbackKeyedQuestions?: () => Question[]
+): Promise<Question[]> {
+  if (questionsContainAnswerKeys(studentQuestions)) {
+    return studentQuestions;
+  }
+
+  // Build transient key lookup map (discarded immediately after submit scoring completes)
+  const keyMap = new Map<string, Partial<Question>>();
+
+  // 1. Seed from optional static/in-memory fallback (for built-in official banks not yet pushed to Supabase)
+  if (resolveFallbackKeyedQuestions) {
+    try {
+      const fallbackQs = resolveFallbackKeyedQuestions();
+      fallbackQs.forEach(fq => {
+        keyMap.set(fq.id, {
+          points: fq.points,
+          correctAnswers: fq.correctAnswers,
+          correctAnswerText: fq.correctAnswerText,
+          matchingPairs: fq.matchingPairs,
+          statements: fq.statements,
+        });
+      });
+    } catch {
+      // Ignore fallback failure
+    }
+  }
+
+  // 2. Overlay authoritative keys from Supabase `cbt_questions` (tiny subject-scoped query, zero images/prompts)
+  if (isSupabaseConfigured && supabase && exam.subjectId) {
+    try {
+      const client = supabase;
+      const { data, error } = await withNetworkRetry(
+        async () =>
+          client
+            .from('cbt_questions')
+            .select(QUESTION_SCORING_COLUMNS)
+            .eq('subject_id', exam.subjectId),
+        1
+      );
+
+      if (!error && Array.isArray(data)) {
+        (data as unknown as Partial<SupabaseQuestionRow>[]).forEach(row => {
+          if (!row.id) return;
+          const matchingPairs = safeParseJsonField<Question['matchingPairs'] | null>(row.matching_pairs_json, null);
+          const statements = safeParseJsonField<Question['statements'] | null>(row.statements_json, null);
+          const correctAnswers = safeParseJsonField<string[] | null>(row.correct_answers_json, null);
+          keyMap.set(row.id, {
+            points: Number.isFinite(Number(row.points)) ? Math.max(0, Math.round(Number(row.points) * 100) / 100) : undefined,
+            correctAnswers: Array.isArray(correctAnswers) ? correctAnswers : undefined,
+            correctAnswerText: row.correct_answer_text ?? undefined,
+            matchingPairs: Array.isArray(matchingPairs) && matchingPairs.length > 0 ? matchingPairs : undefined,
+            statements: Array.isArray(statements) && statements.length > 0 ? statements : undefined,
+          });
+        });
+      }
+    } catch (err) {
+      console.warn('[Supabase] Isolated submit key lookup fallback:', err);
+    }
+  }
+
+  if (keyMap.size === 0) {
+    return studentQuestions;
+  }
+
+  return studentQuestions.map(q => {
+    const auth = keyMap.get(q.id);
+    if (!auth) return q;
+    return {
+      ...q,
+      points: auth.points !== undefined ? auth.points : q.points,
+      correctAnswers: auth.correctAnswers ?? q.correctAnswers,
+      correctAnswerText: auth.correctAnswerText ?? q.correctAnswerText,
+      matchingPairs: auth.matchingPairs ?? q.matchingPairs,
+      statements: auth.statements ?? q.statements,
+    };
+  });
+}
+
 export async function submitExamToSupabase(params: {
   session: StudentExamSession;
   questions: Question[];
@@ -1273,6 +1413,7 @@ export async function submitExamToSupabase(params: {
   keepLocked?: boolean;
   floatingWindowCount?: number;
   onRetryStatus?: (attempt: number, maxAttempts: number, statusMessage: string) => void;
+  resolveFallbackKeyedQuestions?: () => Question[];
 }): Promise<SubmitExamResult> {
   const {
     session,
@@ -1283,10 +1424,16 @@ export async function submitExamToSupabase(params: {
     keepLocked = false,
     floatingWindowCount,
     onRetryStatus,
+    resolveFallbackKeyedQuestions,
   } = params;
   const compactAnswers = buildCompactAnswersJson(session.answers || {});
-  const { scorePg, scoreEssay, finalScore } = calculateProvisionalScore(
+  const scoringQuestions = await resolveAuthoritativeQuestionsForSubmit(
     questions,
+    exam,
+    resolveFallbackKeyedQuestions
+  );
+  const { scorePg, scoreEssay, finalScore } = calculateProvisionalScore(
+    scoringQuestions,
     compactAnswers,
     session.scoreEssay || 0
   );
@@ -3216,6 +3363,7 @@ export interface SupabaseExamScheduleRow {
   duration_minutes: number;
   kkm?: number | null;
   token?: string | null;
+  shuffle_salt?: string | null;
   token_required?: boolean | null;
   is_active?: boolean | null;
   status?: string | null;
@@ -3321,7 +3469,10 @@ function normalizeExamStatus(rawStatus?: string | null, isActive?: boolean | nul
   return 'ongoing';
 }
 
-export function mapExamScheduleToSupabaseRow(exam: ExamSchedule): SupabaseExamScheduleRow {
+export function mapExamScheduleToSupabaseRow(
+  exam: ExamSchedule,
+  options?: { omitShuffleSaltColumn?: boolean }
+): SupabaseExamScheduleRow {
   const isActive =
     typeof exam.isActive === 'boolean'
       ? exam.isActive
@@ -3337,7 +3488,12 @@ export function mapExamScheduleToSupabaseRow(exam: ExamSchedule): SupabaseExamSc
       ? exam.targetClassNames
       : classIds.map(id => CLASS_ID_TO_NAME_MAP[id] || id);
 
-  return {
+  const cleanSalt = (exam.shuffleSalt || '').trim();
+  const tokenValue = cleanSalt
+    ? `SALT:${cleanSalt}`
+    : (exam.token || '');
+
+  const row: SupabaseExamScheduleRow = {
     id: (exam.id || `ex-${Date.now()}`).trim(),
     exam_title: (exam.title || '').trim(),
     subject_id: (exam.subjectId || '').trim(),
@@ -3349,7 +3505,7 @@ export function mapExamScheduleToSupabaseRow(exam: ExamSchedule): SupabaseExamSc
     end_time: normalizeTimeHm(exam.endTime, '09:30'),
     duration_minutes: Math.max(5, Math.round(Number(exam.durationMinutes) || 90)),
     kkm: Math.max(0, Math.min(100, Math.round(Number(exam.kkm) || 75))),
-    token: exam.token || '',
+    token: tokenValue,
     token_required: exam.tokenRequired !== false,
     is_active: isActive,
     status: exam.status || (isActive ? 'ongoing' : 'draft'),
@@ -3359,6 +3515,12 @@ export function mapExamScheduleToSupabaseRow(exam: ExamSchedule): SupabaseExamSc
     total_questions: Math.max(0, Math.round(Number(exam.totalQuestions) || 0)),
     updated_at: new Date().toISOString(),
   };
+
+  if (!options?.omitShuffleSaltColumn && !shuffleSaltColumnUnavailable) {
+    row.shuffle_salt = cleanSalt;
+  }
+
+  return row;
 }
 
 export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): ExamSchedule {
@@ -3383,6 +3545,10 @@ export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): Exam
       ? row.is_active
       : normalizedStatus !== 'draft' && normalizedStatus !== 'finished';
 
+  const rawToken = (row.token || '').trim();
+  const tokenSalt = rawToken.startsWith('SALT:') ? rawToken.slice(5).trim() : '';
+  const resolvedShuffleSalt = (row.shuffle_salt || '').trim() || tokenSalt || undefined;
+
   return {
     id: row.id,
     title: row.exam_title || `Ujian - ${row.subject_name || 'CBT'}`,
@@ -3401,7 +3567,8 @@ export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): Exam
     totalQuestions: typeof row.total_questions === 'number' ? row.total_questions : undefined,
     status: normalizedStatus,
     tokenRequired: row.token_required !== false,
-    token: row.token || undefined,
+    token: rawToken || undefined,
+    shuffleSalt: resolvedShuffleSalt,
     isActive: resolvedIsActive,
     updatedAt: row.updated_at || undefined,
   };
@@ -3433,15 +3600,27 @@ export async function fetchExamSchedulesFromSupabase(options?: {
   }
   try {
     const client = supabase;
-    const { data, error } = await withNetworkRetry(
-      async () =>
-        client
+    const runScheduleSelect = async (cols: string) =>
+      withNetworkRetry(async () => {
+        const queryRes = await client
           .from('cbt_exam_schedules')
-          .select(EXAM_SCHEDULE_COLUMNS)
+          .select(cols)
           .order('scheduled_date', { ascending: true })
-          .order('start_time', { ascending: true }),
-      1
-    );
+          .order('start_time', { ascending: true });
+        return {
+          data: queryRes.data as unknown as SupabaseExamScheduleRow[] | null,
+          error: queryRes.error,
+        };
+      }, 1);
+
+    let res = await runScheduleSelect(getExamScheduleSelectColumns());
+
+    if (res.error && isMissingShuffleSaltColumnError(res.error)) {
+      shuffleSaltColumnUnavailable = true;
+      res = await runScheduleSelect(EXAM_SCHEDULE_COLUMNS_BASE);
+    }
+
+    const { data, error } = res;
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -3482,14 +3661,27 @@ export async function upsertExamScheduleToSupabase(
   }
   try {
     const client = supabase;
-    const row = mapExamScheduleToSupabaseRow(exam);
-    const { error } = await withNetworkRetry(
+    let row = mapExamScheduleToSupabaseRow(exam);
+    let { error } = await withNetworkRetry(
       async () =>
         client
           .from('cbt_exam_schedules')
           .upsert(row, { onConflict: 'id' }),
       4
     );
+
+    if (error && isMissingShuffleSaltColumnError(error)) {
+      shuffleSaltColumnUnavailable = true;
+      row = mapExamScheduleToSupabaseRow(exam, { omitShuffleSaltColumn: true });
+      const retryRes = await withNetworkRetry(
+        async () =>
+          client
+            .from('cbt_exam_schedules')
+            .upsert(row, { onConflict: 'id' }),
+        4
+      );
+      error = retryRes.error;
+    }
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -3509,6 +3701,46 @@ export async function upsertExamScheduleToSupabase(
   }
 }
 
+/**
+ * Generates and persists a fresh shuffle salt for an ExamSchedule so every student's
+ * question ordering and A-E option permutation immediately rotates away from previous patterns.
+ * Automatically persists to `shuffle_salt` (and mirrors `SALT:...` in `token` for backward schema compatibility).
+ */
+export async function refreshExamShuffleSaltInSupabase(
+  exam: ExamSchedule
+): Promise<ExamScheduleMutationResult & { newSalt: string }> {
+  const prevSalt = resolveExamShuffleSalt(exam);
+  let newSalt = generateExamShuffleSalt();
+  if (newSalt === prevSalt) {
+    newSalt = generateExamShuffleSalt();
+  }
+
+  const updatedExam: ExamSchedule = {
+    ...exam,
+    shuffleSalt: newSalt,
+    token: `SALT:${newSalt}`,
+    randomizeQuestions: true,
+    randomizeOptions: true,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      success: true,
+      skipped: true,
+      schedule: updatedExam,
+      newSalt,
+    };
+  }
+
+  const res = await upsertExamScheduleToSupabase(updatedExam);
+  return {
+    ...res,
+    schedule: updatedExam,
+    newSalt,
+  };
+}
+
 export async function upsertMultipleExamSchedulesToSupabase(
   exams: ExamSchedule[]
 ): Promise<{ success: boolean; error?: string; skipped?: boolean }> {
@@ -3521,14 +3753,27 @@ export async function upsertMultipleExamSchedulesToSupabase(
   }
   try {
     const client = supabase;
-    const rows = exams.map(mapExamScheduleToSupabaseRow);
-    const { error } = await withNetworkRetry(
+    let rows = exams.map(ex => mapExamScheduleToSupabaseRow(ex));
+    let { error } = await withNetworkRetry(
       async () =>
         client
           .from('cbt_exam_schedules')
           .upsert(rows, { onConflict: 'id' }),
       4
     );
+
+    if (error && isMissingShuffleSaltColumnError(error)) {
+      shuffleSaltColumnUnavailable = true;
+      rows = exams.map(ex => mapExamScheduleToSupabaseRow(ex, { omitShuffleSaltColumn: true }));
+      const retryRes = await withNetworkRetry(
+        async () =>
+          client
+            .from('cbt_exam_schedules')
+            .upsert(rows, { onConflict: 'id' }),
+        4
+      );
+      error = retryRes.error;
+    }
 
     if (error) {
       const exactMessage = formatSupabaseError(error);
@@ -3717,64 +3962,89 @@ export function mapSupabaseRowToQuestion(row: SupabaseQuestionRow): Question {
 export async function fetchQuestionsFromSupabase(options?: {
   forceRefresh?: boolean;
   maxAgeMs?: number;
+  studentMode?: boolean;
 }): Promise<{
   questions: Question[] | null;
   error?: string;
   tableMissing?: boolean;
   fromCache?: boolean;
 }> {
+  const isStudentMode = Boolean(options?.studentMode);
+  const cacheKey = isStudentMode ? QUESTIONS_STUDENT_CACHE_STORAGE_KEY : QUESTIONS_CACHE_STORAGE_KEY;
+
+  if (isStudentMode) {
+    // Ensure zero privileged answer-key cache remains on student devices
+    purgeSensitiveQuestionCachesForStudent();
+  }
+
   if (!options?.forceRefresh) {
     const cached = readTimestampedCache<Question[]>(
-      QUESTIONS_CACHE_STORAGE_KEY,
+      cacheKey,
       options?.maxAgeMs ?? DEFAULT_STATIC_CACHE_TTL_MS
     );
     if (Array.isArray(cached)) {
-      return { questions: cached, fromCache: true };
+      return {
+        questions: isStudentMode ? cached.map(sanitizeQuestionForStudent) : cached,
+        fromCache: true,
+      };
     }
   }
 
   if (!isSupabaseConfigured || !supabase) {
-    const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    const stale = readTimestampedCache<Question[]>(cacheKey, Number.MAX_SAFE_INTEGER);
     if (Array.isArray(stale)) {
-      return { questions: stale, fromCache: true };
+      return {
+        questions: isStudentMode ? stale.map(sanitizeQuestionForStudent) : stale,
+        fromCache: true,
+      };
     }
     return { questions: null };
   }
 
   try {
     const client = supabase;
+    const selectCols = isStudentMode ? QUESTION_STUDENT_COLUMNS : QUESTION_COLUMNS;
     const { data, error } = await withNetworkRetry(
       async () =>
         client
           .from('cbt_questions')
-          .select(QUESTION_COLUMNS)
+          .select(selectCols)
           .order('number', { ascending: true }),
       1
     );
 
     if (error) {
       if (isMissingQuestionsTableError(error)) {
-        writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, []);
+        writeTimestampedCache(cacheKey, []);
         return { questions: null, tableMissing: true };
       }
       const exactMessage = formatSupabaseError(error);
       console.warn('[Supabase] fetchQuestions failed:', exactMessage);
-      const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+      const stale = readTimestampedCache<Question[]>(cacheKey, Number.MAX_SAFE_INTEGER);
       if (Array.isArray(stale)) {
-        return { questions: stale, fromCache: true };
+        return {
+          questions: isStudentMode ? stale.map(sanitizeQuestionForStudent) : stale,
+          fromCache: true,
+        };
       }
       return { questions: null, error: exactMessage };
     }
 
-    const mapped = ((data || []) as unknown as SupabaseQuestionRow[]).map(mapSupabaseRowToQuestion);
-    writeTimestampedCache(QUESTIONS_CACHE_STORAGE_KEY, mapped);
+    const mapped = ((data || []) as unknown as SupabaseQuestionRow[]).map(row => {
+      const q = mapSupabaseRowToQuestion(row);
+      return isStudentMode ? sanitizeQuestionForStudent(q) : q;
+    });
+    writeTimestampedCache(cacheKey, mapped);
     return { questions: mapped, fromCache: false };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.warn('[Supabase] fetchQuestions network error:', exactMessage);
-    const stale = readTimestampedCache<Question[]>(QUESTIONS_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+    const stale = readTimestampedCache<Question[]>(cacheKey, Number.MAX_SAFE_INTEGER);
     if (Array.isArray(stale)) {
-      return { questions: stale, fromCache: true };
+      return {
+        questions: isStudentMode ? stale.map(sanitizeQuestionForStudent) : stale,
+        fromCache: true,
+      };
     }
     return { questions: null, error: exactMessage };
   }

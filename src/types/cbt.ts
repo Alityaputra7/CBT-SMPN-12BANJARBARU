@@ -158,6 +158,7 @@ export interface ExamSchedule {
   status: ExamStatus;
   tokenRequired: boolean;
   token?: string;
+  shuffleSalt?: string;
   isActive?: boolean;
   updatedAt?: string;
 }
