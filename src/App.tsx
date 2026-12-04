@@ -79,12 +79,14 @@ import {
   upsertMultipleQuestionsToSupabase,
   deleteQuestionsFromSupabase,
   getPendingSubmissions,
+  removePendingSubmission,
   hasAnyPendingBackgroundQueue,
   flushAllPendingBackgroundQueues,
   recordForcedLogoutToSupabase,
   submitExamToSupabase,
   updateOperatorPasswordInSupabase,
-  calculateLogoutPenalty
+  calculateLogoutPenalty,
+  OPERATOR_RESUME_APPROVAL_MESSAGE
 } from './services/supabaseExamService';
 import { isExamMatchingStudentClass, isQuestionMatchingClass } from './utils/classGroups';
 import { getStudentSessionDeviceId, detectClientDeviceInfo } from './utils/sessionDevice';
@@ -305,6 +307,10 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => resolvedInitialUser);
   const [currentStudent, setCurrentStudent] = useState<Student | null>(() => resolvedInitialStudent);
   const [showPasswordChangeModal, setShowPasswordChangeModal] = useState<boolean>(false);
+  const [operatorResumeNotice, setOperatorResumeNotice] = useState<{
+    examId: string;
+    message: string;
+  } | null>(null);
 
   const sessionsRef = useRef<StudentExamSession[]>(sessions);
   const currentRoleRef = useRef<UserRole | null>(currentRole);
@@ -749,14 +755,86 @@ export default function App() {
         ? reconcileSessionsWithStudents(currentStudentsList, supSessionsRes.sessions, defaultExam, baseSessions, { isFullSnapshot: true })
         : reconcileSessionsWithStudents(currentStudentsList, baseSessions, defaultExam, []);
 
-      // If a student just refreshed mid-exam (or on the schedule list after Session 1 finished),
+      // If a student just refreshed mid-exam (or on the schedule list after Session 1 finished / Operator allowed resume),
       // reconcile strictly for their active `(student_nis, active_exam_id)` without mixing exams.
       const activeStudentOnMount = currentStudentRef.current;
       if (currentRoleRef.current === 'siswa' && activeStudentOnMount) {
         const persistedOnMount = loadPersistedStudentSession();
         const persistedActiveExamId = persistedOnMount?.active_exam_id || '';
 
-        if (!persistedActiveExamId) {
+        // Detect if Coordinator/Operator reopened a previously completed or locked exam in Supabase
+        const resumedByOperatorRemote = (supSessionsRes.sessions || []).find(remote => {
+          const matchesStudent =
+            (remote.nis && remote.nis.trim() === activeStudentOnMount.nis.trim()) ||
+            remote.studentId === activeStudentOnMount.id;
+          if (!matchesStudent || remote.status !== 'in_progress' || remote.isLocked) {
+            return false;
+          }
+          const localBefore = baseSessions.find(
+            l =>
+              ((l.nis && l.nis.trim() === activeStudentOnMount.nis.trim()) ||
+                l.studentId === activeStudentOnMount.id) &&
+              l.examId === remote.examId
+          );
+          const wasLocallyStopped = Boolean(
+            localBefore &&
+              (isSessionCompleted(localBefore.status) || localBefore.isLocked || localBefore.status === 'locked')
+          );
+          const wasPersistedLocked = Boolean(
+            persistedOnMount &&
+              persistedOnMount.active_exam_id === remote.examId &&
+              persistedOnMount.is_locked
+          );
+          return wasLocallyStopped || wasPersistedLocked;
+        });
+
+        if (resumedByOperatorRemote) {
+          const resumedExamId = resumedByOperatorRemote.examId;
+          const resumedExamObj = examsRef.current.find(e => e.id === resumedExamId) || defaultExam;
+          const resumedDurationSec = (resumedExamObj?.durationMinutes || 90) * 60;
+          const localBefore = baseSessions.find(
+            l =>
+              ((l.nis && l.nis.trim() === activeStudentOnMount.nis.trim()) ||
+                l.studentId === activeStudentOnMount.id) &&
+              l.examId === resumedExamId
+          );
+          const mergedResume = localBefore
+            ? mergeActiveStudentSessionWithRemote({
+                local: localBefore,
+                remote: resumedByOperatorRemote,
+                defaultDurationSec: resumedDurationSec,
+              }).session
+            : resumedByOperatorRemote;
+
+          const cleanResumedSession: StudentExamSession = {
+            ...mergedResume,
+            status: 'in_progress',
+            isLocked: false,
+            lockReason: undefined,
+            violationsCount: 0,
+            floatingWindowCount: 0,
+            submittedAt: undefined,
+            isOnline: true,
+          };
+
+          // Remove any stale offline pending auto-submit for this exam & clear lock flags in localStorage
+          removePendingSubmission(activeStudentOnMount.nis, resumedExamId);
+          hydratedSessions = hydratedSessions.map(s =>
+            ((s.nis && s.nis.trim() === activeStudentOnMount.nis.trim()) ||
+              s.studentId === activeStudentOnMount.id) &&
+            s.examId === resumedExamId
+              ? cleanResumedSession
+              : s
+          );
+          setSelectedExamId(resumedExamId);
+          selectedExamIdRef.current = resumedExamId;
+          persistStudentAuthState(activeStudentOnMount, resumedExamId, cleanResumedSession);
+          setOperatorResumeNotice({
+            examId: resumedExamId,
+            message: OPERATOR_RESUME_APPROVAL_MESSAGE,
+          });
+          void enterFullscreen();
+        } else if (!persistedActiveExamId) {
           // Student finished previous session & is on the Schedule List -> highlight next available exam
           const nextBest = pickBestExamForStudent(activeStudentOnMount, examsRef.current, hydratedSessions);
           if (nextBest) {
@@ -788,6 +866,14 @@ export default function App() {
             if (mergedResult.isRemoteDone) {
               clearActiveExamFromPersistedStudentSession();
             } else {
+              if (mergedResult.resumedByOperator) {
+                removePendingSubmission(activeStudentOnMount.nis, activeExamId);
+                setOperatorResumeNotice({
+                  examId: activeExamId,
+                  message: OPERATOR_RESUME_APPROVAL_MESSAGE,
+                });
+                void enterFullscreen();
+              }
               persistStudentAuthState(activeStudentOnMount, activeExamId, mergedResult.session);
             }
           } else if (localActive && !remoteActive && (localActive.status === 'in_progress' || localActive.isLocked)) {
@@ -1846,6 +1932,7 @@ export default function App() {
       }
 
       if (isSupabaseConfigured) {
+        const localSessionsSnapshotBeforeLoginFetch = sessionsRef.current;
         // Fetch fresh schedules + ALL existing sessions for this student NIS across all exam_ids
         void Promise.all([
           handleRefreshSchedulesFromSupabase({ silent: true, forStudent: student }),
@@ -1874,7 +1961,7 @@ export default function App() {
             saveToStorage(STORAGE_KEYS.SESSIONS, latestSessions);
           }
 
-          // Re-evaluate best exam now that we know which exams are already completed in Supabase
+          // Re-evaluate best exam now that we know which exams are active/resumed/completed in Supabase
           const bestExam =
             pickBestExamForStudent(student, effectiveSchedules, latestSessions) || targetExam;
           const bestExamId = bestExam?.id || targetExamId;
@@ -1886,6 +1973,28 @@ export default function App() {
               ((s.nis && s.nis.trim() === student.nis.trim()) || s.studentId === student.id) &&
               s.examId === bestExamId
           );
+          const localBeforeForBest = localSessionsSnapshotBeforeLoginFetch.find(
+            s =>
+              ((s.nis && s.nis.trim() === student.nis.trim()) || s.studentId === student.id) &&
+              s.examId === bestExamId
+          );
+          const wasLocallyLockedOrCompleted = Boolean(
+            localBeforeForBest &&
+              (isSessionCompleted(localBeforeForBest.status) ||
+                localBeforeForBest.isLocked ||
+                localBeforeForBest.status === 'locked')
+          );
+          const isOperatorApprovedResume = Boolean(
+            existingBest &&
+              existingBest.status === 'in_progress' &&
+              !existingBest.isLocked &&
+              (wasLocallyLockedOrCompleted ||
+                (Boolean(existingBest.adminActionAt) &&
+                  !existingBest.unlockCooldownUntil &&
+                  (existingBest.violationsCount || 0) === 0 &&
+                  Date.now() - (existingBest.adminActionAt || 0) < 6 * 60 * 60 * 1000))
+          );
+
           const isBestDone = existingBest ? isSessionCompleted(existingBest.status) : false;
 
           if (isBestDone) {
@@ -1984,6 +2093,7 @@ export default function App() {
                 examTitle: bestExam?.title || existingBest.examTitle,
                 unlockCooldownUntil: enforcedCooldownUntil,
                 lockReason: enforcedLockReason,
+                submittedAt: isOperatorApprovedResume ? undefined : existingBest.submittedAt,
                 isOnline: !existingBest.isLocked,
                 deviceSessionId: existingBest.isLocked ? undefined : deviceSessionId,
                 deviceInfo: clientInfo,
@@ -2017,6 +2127,16 @@ export default function App() {
                 finalScore: 0,
                 isPassed: false,
               };
+
+          if (isOperatorApprovedResume) {
+            // Clear any stale offline auto-submit queue & local lock flags, show polite resume notice, and activate fullscreen
+            removePendingSubmission(student.nis, bestExamId);
+            setOperatorResumeNotice({
+              examId: bestExamId,
+              message: OPERATOR_RESUME_APPROVAL_MESSAGE,
+            });
+            void enterFullscreen();
+          }
 
           const merged = reconcileSessionsWithStudents(
             studentsRef.current,
@@ -2098,6 +2218,7 @@ export default function App() {
 
     setForcedLogoutTarget(null);
     setIsProcessingForcedLogout(false);
+    setOperatorResumeNotice(null);
     currentRoleRef.current = null;
     currentStudentRef.current = null;
     setCurrentRole(null);
@@ -2706,6 +2827,10 @@ export default function App() {
             onExitExam={handleLogout}
             onSupabaseError={triggerSupabaseErrorNotification}
             onSupabaseSuccess={clearSupabaseErrorNotification}
+            operatorResumeNotice={
+              operatorResumeNotice?.examId === currentExam.id ? operatorResumeNotice.message : null
+            }
+            onDismissOperatorResumeNotice={() => setOperatorResumeNotice(null)}
             onRefreshSchedules={async () => {
               await handleRefreshSchedulesFromSupabase({ forceRefresh: true });
               if (isSupabaseConfigured && currentStudentRef.current) {

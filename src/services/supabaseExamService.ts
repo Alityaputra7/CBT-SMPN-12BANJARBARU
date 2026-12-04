@@ -94,6 +94,9 @@ export const PENDING_SYNC_OPS_STORAGE_KEY = 'cbt_pending_sync_ops_v1';
 export const FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON =
   'Terkunci & Dikumpulkan Otomatis (3x Pelanggaran Floating Window)';
 
+export const OPERATOR_RESUME_APPROVAL_MESSAGE =
+  'Koordinator/Operator telah mengizinkan Anda melanjutkan ujian. Jawaban sebelumnya telah dipulihkan, harap patuhi peraturan ujian.';
+
 export const FRIENDLY_OFFLINE_SUBMIT_MESSAGE =
   'Jawaban Anda sudah tersimpan aman di perangkat ini. Sistem akan mengirimnya otomatis ke server di latar belakang setiap 15 detik.';
 
@@ -633,6 +636,19 @@ function isMissingFloatingColumnError(err: { code?: string; message?: string } |
   return (
     (err.code === 'PGRST204' || err.code === '42703' || msg.includes('column')) &&
     msg.includes('floating_window_count')
+  );
+}
+
+function isMissingExtendedColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    (err.code === 'PGRST204' || err.code === '42703' || msg.includes('column')) &&
+    (msg.includes('lock_count') ||
+      msg.includes('logout_count') ||
+      msg.includes('unlock_cooldown_until') ||
+      msg.includes('lock_reason') ||
+      msg.includes('admin_action_at'))
   );
 }
 
@@ -1673,6 +1689,224 @@ export async function unlockStudentSessionInSupabase(
   return { success: true, session: unlockedSession };
 }
 
+/**
+ * 3A. ALLOW RESUME EXAM BY COORDINATOR / OPERATOR
+ * Re-opens a student's auto-submitted (`completed`) or violation-locked (`is_locked`) exam session
+ * so they can continue without losing ANY saved answers or their last question position.
+ *
+ * Ultra-Low Traffic & Safe Payload:
+ * - Sends ONLY lightweight status & violation reset columns via `withNetworkRetry`.
+ * - Strictly NEVER overwrites or deletes `answers_json` or `current_question_index`!
+ */
+export async function allowResumeExam(
+  sessionId: string,
+  existingSession?: StudentExamSession
+): Promise<SessionActionResult> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const detId =
+    existingSession?.nis && existingSession?.examId
+      ? buildDeterministicSessionId(existingSession.nis, existingSession.examId)
+      : sessionId;
+
+  // Preserve remaining exam time; only grant a 15-minute recovery buffer if timer already reached 0
+  const needsTimeBuffer =
+    existingSession &&
+    typeof existingSession.timeRemainingSeconds === 'number' &&
+    existingSession.timeRemainingSeconds <= 0;
+  const restoredTimeSeconds = needsTimeBuffer
+    ? 15 * 60
+    : existingSession?.timeRemainingSeconds ?? 90 * 60;
+
+  const baseLocalSession: StudentExamSession = existingSession
+    ? {
+        ...existingSession,
+        id: detId,
+        status: 'in_progress',
+        isLocked: false,
+        lockReason: undefined,
+        violationsCount: 0,
+        floatingWindowCount: 0,
+        lockCount: 0,
+        logoutCount: 0,
+        unlockCooldownUntil: undefined,
+        submittedAt: undefined,
+        isOnline: false,
+        deviceSessionId: undefined,
+        timeRemainingSeconds: restoredTimeSeconds,
+        lastHeartbeat: nowMs,
+        adminActionAt: nowMs,
+        updatedAt: nowIso,
+      }
+    : {
+        id: detId,
+        studentId: '',
+        studentName: '',
+        nis: '',
+        classId: '',
+        className: '',
+        examId: '',
+        examTitle: '',
+        status: 'in_progress',
+        timeRemainingSeconds: restoredTimeSeconds,
+        violationsCount: 0,
+        floatingWindowCount: 0,
+        isLocked: false,
+        lockCount: 0,
+        logoutCount: 0,
+        extraTimeMinutes: 0,
+        deviceInfo: '-',
+        isOnline: false,
+        lastHeartbeat: nowMs,
+        adminActionAt: nowMs,
+        updatedAt: nowIso,
+        answers: {},
+        scorePg: 0,
+        scoreEssay: 0,
+        finalScore: 0,
+        isPassed: false,
+      };
+
+  if (isSupabaseConfigured && supabase) {
+    const client = supabase;
+    // Ultra-lightweight payload — NEVER includes `answers_json` or `current_question_index`!
+    const buildPayload = (includeFloating: boolean, includeExtendedCounters: boolean): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {
+        status: 'in_progress',
+        is_locked: false,
+        violation_count: 0,
+        submitted_at: null,
+        is_online: false,
+        device_session_id: null,
+        admin_action_at: nowMs,
+        updated_at: nowIso,
+      };
+      if (needsTimeBuffer) {
+        payload.time_remaining_seconds = restoredTimeSeconds;
+      }
+      if (includeFloating && !floatingWindowColumnUnavailable) {
+        payload.floating_window_count = 0;
+        payload.lock_reason = null;
+      }
+      if (includeExtendedCounters) {
+        payload.lock_count = 0;
+        payload.logout_count = 0;
+        payload.unlock_cooldown_until = null;
+      }
+      return payload;
+    };
+
+    const runLightweightUpdate = async (
+      payload: Record<string, unknown>,
+      useNisExamMatch: boolean
+    ) => {
+      const selectCols = getSessionSelectColumns(false);
+      return withNetworkRetry(async () => {
+        const query = client
+          .from('cbt_exam_sessions')
+          .update(payload);
+        const filtered =
+          useNisExamMatch && existingSession?.nis && existingSession?.examId
+            ? query.eq('nis', existingSession.nis).eq('exam_id', existingSession.examId)
+            : query.eq('id', sessionId);
+        const res = await filtered.select(selectCols);
+        return {
+          data: res.data as unknown as SupabaseExamSessionRow[] | null,
+          error: res.error,
+        };
+      }, 4);
+    };
+
+    const executeWithColumnFallback = async (useNisExamMatch: boolean) => {
+      let res = await runLightweightUpdate(buildPayload(true, true), useNisExamMatch);
+      if (res.error && isMissingFloatingColumnError(res.error)) {
+        floatingWindowColumnUnavailable = true;
+        res = await runLightweightUpdate(buildPayload(false, true), useNisExamMatch);
+      }
+      if (res.error && isMissingExtendedColumnError(res.error)) {
+        res = await runLightweightUpdate(buildPayload(false, false), useNisExamMatch);
+      }
+      return res;
+    };
+
+    try {
+      let updateRes = await executeWithColumnFallback(false);
+
+      // If no row matched `sessionId` (e.g., deterministic ID vs legacy ID), match by (nis, exam_id)
+      if (
+        !updateRes.error &&
+        (!updateRes.data || updateRes.data.length === 0) &&
+        existingSession?.nis &&
+        existingSession?.examId
+      ) {
+        updateRes = await executeWithColumnFallback(true);
+      }
+
+      if (updateRes.error) {
+        const exactError = formatSupabaseError(updateRes.error);
+        console.error('[Supabase] allowResumeExam failed:', exactError);
+        return {
+          success: false,
+          session: baseLocalSession,
+          error: exactError,
+          isNetworkError: isNetworkFailureError(updateRes.error),
+        };
+      }
+
+      // Fire-and-forget audit log in cbt_violation_logs
+      if (existingSession) {
+        void client
+          .from('cbt_violation_logs')
+          .insert({
+            id: `resume-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+            session_id: detId,
+            student_id: existingSession.studentId,
+            student_name: existingSession.studentName,
+            nis: existingSession.nis,
+            class_name: existingSession.className,
+            exam_id: existingSession.examId,
+            exam_title: existingSession.examTitle,
+            violation_type: 'operator_unlock',
+            description:
+              'Koordinator/Operator mengizinkan siswa melanjutkan ujian (seluruh jawaban dipertahankan & hitungan pelanggaran di-reset ke 0)',
+            violation_number: 0,
+            action_taken: 'OPERATOR_ALLOW_RESUME',
+            created_at: nowIso,
+          })
+          .then(() => {}, () => {});
+      }
+
+      const returnedRow =
+        Array.isArray(updateRes.data) && updateRes.data.length > 0 ? updateRes.data[0] : null;
+      const confirmed: StudentExamSession = returnedRow
+        ? {
+            ...mapSupabaseRowToSession(returnedRow),
+            // Keep existing locally-loaded answers intact since monitor UPDATE intentionally omits answers_json
+            answers:
+              existingSession && Object.keys(existingSession.answers || {}).length > 0
+                ? existingSession.answers
+                : {},
+          }
+        : baseLocalSession;
+
+      syncSingleSession(confirmed).catch(() => false);
+      return { success: true, session: confirmed };
+    } catch (err) {
+      const exactError = err instanceof Error ? err.message : String(err);
+      console.error('[Supabase] allowResumeExam network error:', exactError);
+      return {
+        success: false,
+        session: baseLocalSession,
+        error: exactError,
+        isNetworkError: true,
+      };
+    }
+  }
+
+  await syncSingleSession(baseLocalSession).catch(() => false);
+  return { success: true, session: baseLocalSession };
+}
+
 export interface ForcedLogoutPenaltyResult {
   success: boolean;
   session: StudentExamSession;
@@ -2637,6 +2871,7 @@ export function mergeExamAnswers(
 export interface MergedActiveStudentSessionResult {
   session: StudentExamSession;
   unlockedOrReset: boolean;
+  resumedByOperator?: boolean;
   isRemoteReset: boolean;
   isRemoteDone: boolean;
   needsRemoteBackfill: boolean;
@@ -2645,8 +2880,8 @@ export interface MergedActiveStudentSessionResult {
 /**
  * Authoritatively reconciles an active student's session between Supabase (SSoT)
  * and localStorage backup (especially after browser refresh):
- * - Operator actions (Reset, Buka Kunci, Paksa Kumpul, Tambah Waktu) ALWAYS win.
- * - Completed / submitted status in Supabase ALWAYS wins.
+ * - Operator actions (Reset, Buka Kunci, Izinkan Lanjutkan Ujian, Paksa Kumpul, Tambah Waktu) ALWAYS win.
+ * - Completed / submitted status in Supabase ALWAYS wins (unless Operator reopened it to `in_progress`).
  * - During active/locked exams without Operator unlock, preserves all answers
  *   (per-question union), current_question_index, tighter remaining timer,
  *   and max(violation_count) so refresh NEVER resets violations or drops answers.
@@ -2659,14 +2894,20 @@ export function mergeActiveStudentSessionWithRemote(params: {
   const { local, remote, defaultDurationSec } = params;
 
   const isLocalLocked = Boolean(local.isLocked || local.status === 'locked');
+  const isLocalDone = isSessionCompleted(local.status);
   const isRemoteUnlocked = !remote.isLocked && remote.status !== 'locked';
   const isRemoteReset = remote.status === 'not_started' && !remote.isLocked;
   const isRemoteDone = isSessionCompleted(remote.status);
+  const isOperatorResumedFromDone = isLocalDone && remote.status === 'in_progress' && !remote.isLocked;
+  const isOperatorResumed =
+    isOperatorResumedFromDone ||
+    (isLocalLocked && remote.status === 'in_progress' && !remote.isLocked);
   const isAdminIntervention = Boolean(
     remote.adminActionAt && remote.adminActionAt !== local.adminActionAt
   );
 
   const unlockedOrReset =
+    isOperatorResumed ||
     (isLocalLocked && isRemoteUnlocked) ||
     (local.status !== 'not_started' && isRemoteReset) ||
     (local.violationsCount > 0 && remote.violationsCount === 0 && isRemoteUnlocked && Boolean(remote.adminActionAt)) ||
@@ -2689,6 +2930,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
         timeRemainingSeconds: remote.timeRemainingSeconds || defaultDurationSec,
       },
       unlockedOrReset: true,
+      resumedByOperator: false,
       isRemoteReset: true,
       isRemoteDone: false,
       needsRemoteBackfill: false,
@@ -2700,6 +2942,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
     return {
       session: remote,
       unlockedOrReset,
+      resumedByOperator: false,
       isRemoteReset: false,
       isRemoteDone: true,
       needsRemoteBackfill: false,
@@ -2709,7 +2952,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
   const mergedAnswers = mergeExamAnswers(remote.answers, local.answers);
   const remoteUpdatedMs = remote.updatedAt ? Date.parse(remote.updatedAt) : remote.lastHeartbeat || 0;
   const localUpdatedMs = local.updatedAt ? Date.parse(local.updatedAt) : local.lastHeartbeat || 0;
-  const localIsNewer = localUpdatedMs > remoteUpdatedMs;
+  const localIsNewer = !isOperatorResumed && localUpdatedMs > remoteUpdatedMs;
 
   const mergedQuestionIndex = localIsNewer
     ? Math.max(0, local.currentQuestionIndex ?? remote.currentQuestionIndex ?? 0)
@@ -2717,8 +2960,13 @@ export function mergeActiveStudentSessionWithRemote(params: {
 
   const operatorAddedTime = (remote.extraTimeMinutes || 0) > (local.extraTimeMinutes || 0);
   let mergedTimeRemaining: number;
-  if (operatorAddedTime) {
-    mergedTimeRemaining = remote.timeRemainingSeconds || defaultDurationSec;
+  if (isOperatorResumed || operatorAddedTime) {
+    mergedTimeRemaining =
+      remote.timeRemainingSeconds > 0
+        ? remote.timeRemainingSeconds
+        : local.timeRemainingSeconds > 0
+          ? local.timeRemainingSeconds
+          : defaultDurationSec;
   } else if (remote.timeRemainingSeconds > 0 && local.timeRemainingSeconds > 0) {
     mergedTimeRemaining = Math.min(remote.timeRemainingSeconds, local.timeRemainingSeconds);
   } else {
@@ -2731,17 +2979,26 @@ export function mergeActiveStudentSessionWithRemote(params: {
     local.floatingWindowCount || 0
   );
 
-  // 3. Operator explicitly unlocked / cleared violations -> Supabase lock, violation & cooldown state wins
+  // 3. Operator explicitly unlocked / allowed resume / cleared violations -> Supabase authoritative state wins
   if (unlockedOrReset) {
+    const isFullOperatorResume =
+      isOperatorResumed ||
+      (isAdminIntervention &&
+        remote.status === 'in_progress' &&
+        !remote.isLocked &&
+        (remote.violationsCount || 0) === 0 &&
+        !remote.unlockCooldownUntil);
+
     const unlockedSession: StudentExamSession = {
       ...remote,
       isLocked: Boolean(remote.isLocked),
       lockReason: remote.isLocked ? remote.lockReason : (remote.unlockCooldownUntil ? remote.lockReason : undefined),
-      lockCount: Math.max(remote.lockCount || 0, local.lockCount || 0),
-      logoutCount: mergedLogoutCount,
+      lockCount: isFullOperatorResume ? (remote.lockCount || 0) : Math.max(remote.lockCount || 0, local.lockCount || 0),
+      logoutCount: isFullOperatorResume ? (remote.logoutCount || 0) : mergedLogoutCount,
       floatingWindowCount: remote.floatingWindowCount || 0,
       unlockCooldownUntil: remote.isLocked ? undefined : (remote.unlockCooldownUntil ?? undefined),
       violationsCount: remote.violationsCount || 0,
+      submittedAt: undefined,
       status: remote.isLocked ? 'locked' : remote.status,
       answers: mergedAnswers,
       currentQuestionIndex: mergedQuestionIndex,
@@ -2751,6 +3008,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
     return {
       session: unlockedSession,
       unlockedOrReset: true,
+      resumedByOperator: isFullOperatorResume,
       isRemoteReset: false,
       isRemoteDone: false,
       needsRemoteBackfill: needsBackfill,

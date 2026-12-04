@@ -30,6 +30,7 @@ import {
   CheckSquare,
   Square,
   Unlock,
+  PlayCircle,
   Radio,
   Calculator
 } from 'lucide-react';
@@ -91,6 +92,7 @@ import { formatDateIndo, validateExamSchedule } from '../../utils/scheduleValida
 import { isSupabaseConfigured, supabaseConfigError } from '../../lib/supabaseClient';
 import {
   unlockStudentSessionInSupabase,
+  allowResumeExam,
   calculateUnlockCooldown,
   formatCooldownMMSS,
   syncMultipleSessionsWithDetails,
@@ -163,6 +165,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'overview' | 'monitoring' | 'students' | 'teachers' | 'subjects' | 'questions' | 'schedules' | 'results' | 'cards' | 'logs' | 'settings'>('overview');
   const [isUnlockingId, setIsUnlockingId] = useState<string | null>(null);
+  const [isResumingId, setIsResumingId] = useState<string | null>(null);
+  const [resumeConfirmSession, setResumeConfirmSession] = useState<StudentExamSession | null>(null);
+  const [resumeFeedbackToast, setResumeFeedbackToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isRefreshingSupabase, setIsRefreshingSupabase] = useState<boolean>(false);
   const [isRefreshingSchedules, setIsRefreshingSchedules] = useState<boolean>(false);
   const [busyScheduleId, setBusyScheduleId] = useState<string | null>(null);
@@ -474,6 +479,47 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       }
     } finally {
       setIsUnlockingId(null);
+    }
+  };
+
+  const handleConfirmAllowResumeExam = async () => {
+    const targetSession = resumeConfirmSession;
+    if (!targetSession) return;
+
+    setIsResumingId(targetSession.id);
+    try {
+      const result = await allowResumeExam(targetSession.id, targetSession);
+      onUpdateSessions(
+        sessions.map(s =>
+          s.id === targetSession.id ||
+          (s.nis === targetSession.nis && s.examId === targetSession.examId)
+            ? result.session
+            : s
+        )
+      );
+      onAddAuditLog(
+        'IZINKAN_LANJUTKAN_UJIAN',
+        `Koordinator/Operator mengizinkan ${targetSession.studentName} (${targetSession.nis}) melanjutkan ujian "${targetSession.examTitle || targetSession.examId}" dengan mempertahankan seluruh jawaban terakhir & mereset pelanggaran ke 0.`
+      );
+      setResumeConfirmSession(null);
+      if (!result.success && result.error) {
+        setResumeFeedbackToast({
+          type: 'error',
+          message: `Status lokal diperbarui untuk ${targetSession.studentName}, namun sinkronisasi Supabase gagal: ${result.error}`,
+        });
+      } else {
+        setResumeFeedbackToast({
+          type: 'success',
+          message: `${targetSession.studentName} telah diizinkan melanjutkan ujian. Jawaban terakhir tetap utuh dan pelanggaran di-reset ke 0. Siswa dapat login ulang atau refresh halaman.`,
+        });
+      }
+      setTimeout(() => {
+        setResumeFeedbackToast(prev =>
+          prev && prev.message.includes(targetSession.studentName) ? null : prev
+        );
+      }, 9000);
+    } finally {
+      setIsResumingId(null);
     }
   };
 
@@ -1267,11 +1313,25 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       {activeTab === 'monitoring' && (() => {
         const maxViolationsAllowed = schoolSetting.maxViolations || 3;
         const lockedOrViolatedSessions = sessions.filter(
-          s => s.isLocked || s.status === 'locked' || s.violationsCount > 0
+          s =>
+            s.isLocked ||
+            s.status === 'locked' ||
+            s.violationsCount > 0 ||
+            (s.floatingWindowCount || 0) >= 3 ||
+            (isSessionCompleted(s.status) && Boolean(s.lockReason))
         );
 
         const getMonitorPriority = (s: StudentExamSession) => {
           if (s.isLocked || s.status === 'locked') return 0;
+          if (
+            isSessionCompleted(s.status) &&
+            ((s.floatingWindowCount || 0) >= 3 ||
+              (s.logoutCount || 0) >= 3 ||
+              s.violationsCount >= maxViolationsAllowed ||
+              Boolean(s.lockReason))
+          ) {
+            return 0;
+          }
           if (s.violationsCount > 0 && s.status === 'in_progress') return 1;
           if (s.status === 'in_progress') return 2;
           if (isSessionCompleted(s.status)) return 3;
@@ -1402,15 +1462,24 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 
                 <div className="flex flex-wrap gap-2">
                   {lockedOrViolatedSessions
-                    .filter(s => s.isLocked || s.status === 'locked' || s.violationsCount >= maxViolationsAllowed)
+                    .filter(
+                      s =>
+                        s.isLocked ||
+                        s.status === 'locked' ||
+                        s.violationsCount >= maxViolationsAllowed ||
+                        (s.floatingWindowCount || 0) >= 3 ||
+                        (isSessionCompleted(s.status) && Boolean(s.lockReason))
+                    )
                     .map(ls => {
                       const lsExam = exams.find(e => e.id === ls.examId);
                       const isUnlocking = isUnlockingId === ls.id;
+                      const isResuming = isResumingId === ls.id;
+                      const lsDone = isSessionCompleted(ls.status);
                       const lsCooldown = calculateUnlockCooldown(ls.lockCount || 1);
                       return (
                         <div
                           key={`${ls.nis}_${ls.examId}_${ls.id}`}
-                          className="flex items-center gap-2 bg-white border border-rose-300 rounded-lg px-2.5 py-1.5 text-xs shadow-2xs"
+                          className="flex flex-wrap items-center gap-2 bg-white border border-rose-300 rounded-lg px-2.5 py-1.5 text-xs shadow-2xs"
                         >
                           <div>
                             <span className="font-bold text-slate-900">{ls.studentName}</span>
@@ -1418,20 +1487,40 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             <span className="ml-1.5 font-mono text-[10px] font-bold text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded">
                               {ls.violationsCount}/{maxViolationsAllowed}
                             </span>
-                            <span className="ml-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
-                              Blokir ke-{lsCooldown.lockCount} · Tunggu {lsCooldown.penaltyMinutes}m
-                            </span>
+                            {lsDone ? (
+                              <span className="ml-1 text-[10px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                                Auto-Submit Pelanggaran
+                              </span>
+                            ) : (
+                              <span className="ml-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                Blokir ke-{lsCooldown.lockCount} · Tunggu {lsCooldown.penaltyMinutes}m
+                              </span>
+                            )}
                           </div>
                           <button
-                            onClick={() => void handleUnlockSession(ls.id, ls.studentName)}
-                            disabled={isUnlocking}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-60"
-                            title={`Buka kunci & terapkan sanksi masa tunggu ${lsCooldown.penaltyMinutes} menit`}
+                            type="button"
+                            onClick={() => setResumeConfirmSession(ls)}
+                            disabled={isResuming}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-60"
+                            title="Izinkan siswa melanjutkan ujian tanpa menghapus jawaban terakhir & reset pelanggaran ke 0"
                           >
-                            <Unlock className="w-3 h-3" />
-                            {isUnlocking ? 'Membuka...' : 'Buka Kunci'}
+                            <PlayCircle className="w-3 h-3" />
+                            {isResuming ? 'Memproses...' : 'Izinkan Lanjutkan Ujian'}
                           </button>
+                          {!lsDone && (
+                            <button
+                              type="button"
+                              onClick={() => void handleUnlockSession(ls.id, ls.studentName)}
+                              disabled={isUnlocking}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 rounded hover:bg-amber-200 transition-colors cursor-pointer disabled:opacity-60"
+                              title={`Buka kunci dengan sanksi masa tunggu ${lsCooldown.penaltyMinutes} menit`}
+                            >
+                              <Unlock className="w-3 h-3" />
+                              {isUnlocking ? 'Membuka...' : 'Buka Kunci'}
+                            </button>
+                          )}
                           <button
+                            type="button"
                             onClick={() => handleOpenResetSingle(ls)}
                             className="px-2 py-1 text-[11px] font-semibold bg-rose-100 text-rose-800 rounded hover:bg-rose-200 transition-colors cursor-pointer"
                           >
@@ -1441,6 +1530,32 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                       );
                     })}
                 </div>
+              </div>
+            )}
+
+            {resumeFeedbackToast && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                  resumeFeedbackToast.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-rose-50 border-rose-300 text-rose-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  {resumeFeedbackToast.type === 'success' ? (
+                    <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>{resumeFeedbackToast.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setResumeFeedbackToast(null)}
+                  className="text-slate-500 hover:text-slate-800 font-bold text-xs px-1.5 cursor-pointer"
+                >
+                  Tutup
+                </button>
               </div>
             )}
 
@@ -1759,56 +1874,93 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             )}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            <div className="flex items-center justify-end gap-1.5">
-                              {!isSessionDone && (isSessionLocked || s.violationsCount >= maxViolationsAllowed) ? (
-                                <button
-                                  onClick={() => void handleUnlockSession(s.id, s.studentName)}
-                                  disabled={isUnlockingId === s.id}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 transition-colors cursor-pointer shadow-2xs disabled:opacity-60"
-                                  title="Buka kunci & reset pelanggaran agar siswa bisa langsung melanjutkan ujian tanpa kehilangan jawaban"
-                                >
-                                  <Unlock className="w-3 h-3" />
-                                  {isUnlockingId === s.id ? 'Membuka...' : 'Buka Kunci'}
-                                </button>
-                              ) : s.status === 'in_progress' ? (
-                                <>
-                                  <button
-                                    onClick={() => handleAddExtraTime(s.id, s.studentName)}
-                                    className="px-2 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors cursor-pointer"
-                                    title="Tambah 15 menit"
-                                  >
-                                    +15m
-                                  </button>
-                                  <button
-                                    onClick={() => handleForceSubmit(s.id, s.studentName)}
-                                    className="px-2 py-1 text-[11px] font-medium bg-amber-100 hover:bg-amber-200 text-amber-800 rounded transition-colors cursor-pointer"
-                                    title="Paksa Kumpulkan"
-                                  >
-                                    Kumpul
-                                  </button>
-                                </>
-                              ) : null}
+                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                              {(() => {
+                                const isStoppedByViolation =
+                                  isAutoSubmittedFloating ||
+                                  isAutoSubmittedLogout ||
+                                  isSessionLocked ||
+                                  s.violationsCount >= maxViolationsAllowed ||
+                                  floatingWindowCountNum >= 3 ||
+                                  Boolean(s.lockReason);
+                                const canAllowResume = isSessionDone || isStoppedByViolation;
+                                const isResumingRow = isResumingId === s.id;
+                                return (
+                                  <>
+                                    {canAllowResume && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setResumeConfirmSession(s)}
+                                        disabled={isResumingRow}
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded transition-colors cursor-pointer shadow-2xs disabled:opacity-60 ${
+                                          isStoppedByViolation
+                                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                            : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
+                                        }`}
+                                        title="Izinkan siswa melanjutkan ujian: seluruh jawaban terakhir dipertahankan & pelanggaran di-reset ke 0"
+                                      >
+                                        <PlayCircle className="w-3 h-3" />
+                                        {isResumingRow ? 'Memproses...' : 'Izinkan Lanjutkan Ujian'}
+                                      </button>
+                                    )}
 
-                              {(s.isOnline || s.deviceSessionId || s.status === 'in_progress' || isSessionLocked) && (
-                                <button
-                                  onClick={() => handleResetSession(s.id, s.studentName)}
-                                  className="px-2 py-1 text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded transition-colors cursor-pointer"
-                                  title="Reset sesi login perangkat agar siswa bisa pindah HP/laptop tanpa menghapus jawaban"
-                                >
-                                  Reset Login / Sesi
-                                </button>
-                              )}
+                                    {!isSessionDone && (isSessionLocked || s.violationsCount >= maxViolationsAllowed) ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleUnlockSession(s.id, s.studentName)}
+                                        disabled={isUnlockingId === s.id}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 rounded hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60"
+                                        title="Buka kunci dengan sanksi masa tunggu progresif"
+                                      >
+                                        <Unlock className="w-3 h-3" />
+                                        {isUnlockingId === s.id ? 'Membuka...' : 'Buka Kunci'}
+                                      </button>
+                                    ) : s.status === 'in_progress' ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAddExtraTime(s.id, s.studentName)}
+                                          className="px-2 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded transition-colors cursor-pointer"
+                                          title="Tambah 15 menit"
+                                        >
+                                          +15m
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleForceSubmit(s.id, s.studentName)}
+                                          className="px-2 py-1 text-[11px] font-medium bg-amber-100 hover:bg-amber-200 text-amber-800 rounded transition-colors cursor-pointer"
+                                          title="Paksa Kumpulkan"
+                                        >
+                                          Kumpul
+                                        </button>
+                                      </>
+                                    ) : null}
 
-                              {canResetAccount && (
-                                <button
-                                  onClick={() => handleOpenResetSingle(s)}
-                                  className="px-2 py-1 text-[11px] font-medium bg-rose-100 hover:bg-rose-200 text-rose-800 rounded transition-colors flex items-center gap-1 cursor-pointer"
-                                  title="Reset akun & pelanggaran siswa ini agar bisa ujian ulang dari awal"
-                                >
-                                  <RotateCcw className="w-3 h-3" />
-                                  Reset Akun
-                                </button>
-                              )}
+                                    {(s.isOnline || s.deviceSessionId || s.status === 'in_progress' || isSessionLocked) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleResetSession(s.id, s.studentName)}
+                                        className="px-2 py-1 text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded transition-colors cursor-pointer"
+                                        title="Reset sesi login perangkat agar siswa bisa pindah HP/laptop tanpa menghapus jawaban"
+                                      >
+                                        Reset Login / Sesi
+                                      </button>
+                                    )}
+
+                                    {canResetAccount && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenResetSingle(s)}
+                                        className="px-2 py-1 text-[11px] font-medium bg-rose-100 hover:bg-rose-200 text-rose-800 rounded transition-colors flex items-center gap-1 cursor-pointer"
+                                        title="Reset akun & pelanggaran siswa ini agar bisa ujian ulang dari awal"
+                                      >
+                                        <RotateCcw className="w-3 h-3" />
+                                        Reset Akun
+                                      </button>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           </td>
                         </tr>
@@ -1835,7 +1987,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     <div
                       key={v.id}
                       className={`p-2.5 rounded-lg border text-[11px] flex items-start justify-between gap-2 ${
-                        v.actionTaken === 'OPERATOR_UNLOCK'
+                        v.actionTaken === 'OPERATOR_UNLOCK' || v.actionTaken === 'OPERATOR_ALLOW_RESUME'
                           ? 'bg-emerald-50/70 border-emerald-200'
                           : v.actionTaken.startsWith('AUTO_LOCK') || v.actionTaken.startsWith('AUTO_SUBMIT')
                             ? 'bg-rose-50/70 border-rose-200'
@@ -1850,9 +2002,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                       </div>
                       <div className="text-right shrink-0">
                         <span className={`inline-block font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                          v.actionTaken === 'OPERATOR_UNLOCK'
+                          v.actionTaken === 'OPERATOR_UNLOCK' || v.actionTaken === 'OPERATOR_ALLOW_RESUME'
                             ? 'bg-emerald-100 text-emerald-800'
-                            : v.actionTaken.startsWith('AUTO_LOCK')
+                            : v.actionTaken.startsWith('AUTO_LOCK') || v.actionTaken.startsWith('AUTO_SUBMIT')
                               ? 'bg-rose-100 text-rose-800'
                               : 'bg-amber-100 text-amber-800'
                         }`}>
@@ -3696,6 +3848,89 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           initialTeacherName={resultsTeacherName}
           initialTeacherNip={resultsTeacherNip}
         />
+      )}
+
+      {/* Confirmation Modal: Izinkan Lanjutkan Ujian (Preserves answers_json & resets violations) */}
+      {resumeConfirmSession && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="bg-emerald-600 px-5 py-4 text-white flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                <PlayCircle className="w-5 h-5 text-white" />
+              </div>
+              <div>
+                <span className="block text-[10px] font-bold uppercase tracking-wider text-emerald-100">
+                  Persetujuan Koordinator / Operator
+                </span>
+                <h3 className="text-base font-bold leading-tight">
+                  Izinkan Lanjutkan Ujian
+                </h3>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs text-slate-700">
+              <p className="text-sm text-slate-800 leading-relaxed">
+                Izinkan <strong>{resumeConfirmSession.studentName}</strong> melanjutkan ujian? Seluruh jawaban terakhir siswa akan dipertahankan dan hitungan pelanggaran akan di-reset.
+              </p>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-[11px]">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">NIS / Kelas</span>
+                  <span className="font-semibold text-slate-800">
+                    {resumeConfirmSession.nis} · Kelas {resumeConfirmSession.className}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Mata Pelajaran</span>
+                  <span className="font-semibold text-slate-800 text-right">
+                    {exams.find(e => e.id === resumeConfirmSession.examId)?.subjectName ||
+                      resumeConfirmSession.examTitle ||
+                      resumeConfirmSession.examId}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Jawaban Tersimpan</span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    {Math.max(
+                      resumeConfirmSession.answeredCount || 0,
+                      Object.keys(resumeConfirmSession.answers || {}).length
+                    )}{' '}
+                    soal (tetap utuh)
+                  </span>
+                </div>
+                {resumeConfirmSession.lockReason && (
+                  <div className="pt-1 border-t border-slate-200 text-rose-700 font-medium">
+                    Keterangan sebelumnya: {resumeConfirmSession.lockReason}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isResumingId === resumeConfirmSession.id}
+                  onClick={() => setResumeConfirmSession(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isResumingId === resumeConfirmSession.id}
+                  onClick={() => void handleConfirmAllowResumeExam()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-60"
+                >
+                  <PlayCircle className="w-3.5 h-3.5" />
+                  <span>
+                    {isResumingId === resumeConfirmSession.id
+                      ? 'Menyimpan ke Supabase...'
+                      : 'Ya, Izinkan Lanjutkan'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

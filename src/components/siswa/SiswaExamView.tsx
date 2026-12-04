@@ -57,7 +57,9 @@ import {
   mergeExamAnswers,
   FRIENDLY_OFFLINE_SUBMIT_MESSAGE,
   FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON,
+  OPERATOR_RESUME_APPROVAL_MESSAGE,
   getPendingSubmissionForExam,
+  removePendingSubmission,
   flushPendingSubmissionsToSupabase,
   calculateUnlockCooldown,
   formatCooldownMMSS,
@@ -182,6 +184,8 @@ interface SiswaExamViewProps {
   onSupabaseError?: (message: string) => void;
   onSupabaseSuccess?: () => void;
   onRefreshSchedules?: () => Promise<void>;
+  operatorResumeNotice?: string | null;
+  onDismissOperatorResumeNotice?: () => void;
 }
 
 export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
@@ -200,7 +204,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
   onExitExam,
   onSupabaseError,
   onSupabaseSuccess,
-  onRefreshSchedules
+  onRefreshSchedules,
+  operatorResumeNotice = null,
+  onDismissOperatorResumeNotice
 }) => {
   const persistedForExam = (() => {
     const p = loadPersistedStudentSession();
@@ -308,6 +314,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     focusReturned: boolean;
   } | null>(null);
   const [screenOffNotice, setScreenOffNotice] = useState<string | null>(null);
+  const [localResumeNotice, setLocalResumeNotice] = useState<string | null>(null);
   const [showMobileQuestionList, setShowMobileQuestionList] = useState(false);
 
   const reportSyncError = (message: string) => {
@@ -561,14 +568,28 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     }
   };
 
-  // Sync prop updates onto sessionRef WITHOUT ever letting parent re-renders/polling overwrite active localAnswers
+  // Sync prop updates onto sessionRef WITHOUT letting parent re-renders overwrite active localAnswers,
+  // while ALWAYS restoring answers from Supabase if parent hydrated recovered answers (e.g., Operator allowed resume)
   useEffect(() => {
     const switchedExam = lastExamIdRef.current !== exam.id;
+    const prevSess = sessionRef.current;
     const isExplicitReset =
       session.status === 'not_started' &&
       !session.isLocked &&
       Object.keys(session.answers || {}).length === 0 &&
-      (sessionRef.current.status !== 'not_started' || Object.keys(localAnswersRef.current || {}).length > 0);
+      (prevSess.status !== 'not_started' || Object.keys(localAnswersRef.current || {}).length > 0);
+
+    const transitionedFromStoppedToResume =
+      (isSessionCompleted(prevSess.status) || prevSess.isLocked || prevSess.status === 'locked') &&
+      session.status === 'in_progress' &&
+      !session.isLocked;
+
+    const incomingAnswerCount = Object.keys(session.answers || {}).length;
+    const currentLocalAnswerCount = Object.keys(localAnswersRef.current || {}).length;
+    const hasRecoveredAnswers =
+      !isExplicitReset &&
+      incomingAnswerCount > 0 &&
+      (incomingAnswerCount > currentLocalAnswerCount || transitionedFromStoppedToResume);
 
     if (switchedExam || isExplicitReset) {
       clearTextDebounceTimer();
@@ -582,13 +603,32 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       localAnswersRef.current = freshAnswers;
       setLocalAnswers(freshAnswers);
       sessionRef.current = { ...session, answers: freshAnswers };
+    } else if (hasRecoveredAnswers) {
+      const mergedRecovered = mergeExamAnswers(session.answers, localAnswersRef.current);
+      localAnswersRef.current = mergedRecovered;
+      setLocalAnswers(mergedRecovered);
+      sessionRef.current = { ...session, answers: mergedRecovered };
+      if (transitionedFromStoppedToResume) {
+        removePendingSubmission(student.nis, exam.id);
+        setJustCompletedExamId(null);
+        setHasStarted(true);
+        setLocalResumeNotice(OPERATOR_RESUME_APPROVAL_MESSAGE);
+        void requestBrowserFullscreen();
+      }
     } else {
       sessionRef.current = {
         ...session,
         answers: localAnswersRef.current
       };
+      if (transitionedFromStoppedToResume) {
+        removePendingSubmission(student.nis, exam.id);
+        setJustCompletedExamId(null);
+        setHasStarted(true);
+        setLocalResumeNotice(OPERATOR_RESUME_APPROVAL_MESSAGE);
+        void requestBrowserFullscreen();
+      }
     }
-  }, [session, exam.id]);
+  }, [session, exam.id, student.nis]);
 
   // Clear pending debounce timer on unmount or exam switch
   useEffect(() => {
@@ -722,6 +762,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       setCooldownUntil(null);
       setTimeRemaining(session.timeRemainingSeconds > 0 ? session.timeRemainingSeconds : defaultSec);
     } else if (!session.isLocked && session.status === 'in_progress') {
+      setJustCompletedExamId(prev => (prev === exam.id ? null : prev));
       setHasStarted(true);
       setViolationAlert(null);
       const nextCooldown =
@@ -1338,9 +1379,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
 
     const remote = res.session;
     const isLocalLocked = Boolean(localLatest.isLocked || localLatest.status === 'locked');
+    const isLocalDone = isSessionCompleted(localLatest.status);
     const isRemoteLocked = Boolean(remote.isLocked || remote.status === 'locked');
     const isRemoteReset = remote.status === 'not_started' && !isRemoteLocked;
     const isRemoteDone = isSessionCompleted(remote.status);
+    const isOperatorResumedFromDone = isLocalDone && remote.status === 'in_progress' && !isRemoteLocked;
     const isAdminUnlocked = isLocalLocked && !isRemoteLocked;
     const isAdminLocked = !isLocalLocked && isRemoteLocked;
     const isAdminViolationReset =
@@ -1422,8 +1465,9 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         return { unlocked: true, statusText: 'Ujian sudah berstatus selesai di Supabase.' };
       }
 
-      // 3. Operator administrative interventions (unlock, lock, violation reset, extra time, cooldown)
+      // 3. Operator administrative interventions (allow resume, unlock, lock, violation reset, extra time, cooldown)
       const hasAdminChange =
+        isOperatorResumedFromDone ||
         isAdminUnlocked ||
         isAdminLocked ||
         isAdminViolationReset ||
@@ -1436,25 +1480,53 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
         if (isLocalLocked) {
           return {
             unlocked: false,
-            statusText: `Status di Supabase masih TERKUNCI (${localLatest.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" di Dashboard Operator.`,
+            statusText: `Status di Supabase masih TERKUNCI (${localLatest.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" atau "Izinkan Lanjutkan Ujian" di Dashboard Operator.`,
           };
         }
         return { unlocked: false };
       }
 
-      // Apply ONLY administrative fields while keeping `answers: localAnswersRef.current` 100% untouched
-      const nextTimeRemaining = isAdminExtraTime
-        ? Math.max(
-            timeRemainingRef.current + ((remote.extraTimeMinutes || 0) - (localLatest.extraTimeMinutes || 0)) * 60,
-            remote.timeRemainingSeconds || timeRemainingRef.current
-          )
-        : timeRemainingRef.current;
+      // If Operator allowed resume from completed/locked state, restore full answers from Supabase merged with local
+      const shouldRestoreRemoteAnswers =
+        isOperatorResumedFromDone ||
+        (isAdminUnlocked &&
+          Object.keys(remote.answers || {}).length > Object.keys(localAnswersRef.current || {}).length);
+      const effectiveAnswers = shouldRestoreRemoteAnswers
+        ? mergeExamAnswers(remote.answers, localAnswersRef.current)
+        : localAnswersRef.current;
 
-      const resolvedLockCount = Math.max(remote.lockCount || 0, localLatest.lockCount || 0);
-      const resolvedLogoutCount = Math.max(remote.logoutCount || 0, localLatest.logoutCount || 0);
+      if (shouldRestoreRemoteAnswers) {
+        localAnswersRef.current = effectiveAnswers;
+        setLocalAnswers(effectiveAnswers);
+      }
+
+      const nextTimeRemaining = isOperatorResumedFromDone
+        ? (remote.timeRemainingSeconds > 0 ? remote.timeRemainingSeconds : defaultDurationSec)
+        : isAdminExtraTime
+          ? Math.max(
+              timeRemainingRef.current + ((remote.extraTimeMinutes || 0) - (localLatest.extraTimeMinutes || 0)) * 60,
+              remote.timeRemainingSeconds || timeRemainingRef.current
+            )
+          : timeRemainingRef.current;
+
+      const isFullResumeWithoutCooldown =
+        (isOperatorResumedFromDone || isAdminUnlocked) &&
+        !isRemoteLocked &&
+        remote.status === 'in_progress' &&
+        !remote.unlockCooldownUntil &&
+        (remote.violationsCount || 0) === 0;
+
+      const resolvedLockCount = isFullResumeWithoutCooldown
+        ? (remote.lockCount || 0)
+        : Math.max(remote.lockCount || 0, localLatest.lockCount || 0);
+      const resolvedLogoutCount = isFullResumeWithoutCooldown
+        ? (remote.logoutCount || 0)
+        : Math.max(remote.logoutCount || 0, localLatest.logoutCount || 0);
       const resolvedCooldownUntil = isRemoteLocked
         ? undefined
-        : remote.unlockCooldownUntil ?? localLatest.unlockCooldownUntil ?? undefined;
+        : isFullResumeWithoutCooldown
+          ? undefined
+          : remote.unlockCooldownUntil ?? localLatest.unlockCooldownUntil ?? undefined;
 
       const adminUpdatedSession: StudentExamSession = {
         ...localLatest,
@@ -1467,35 +1539,54 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             : undefined,
         lockCount: resolvedLockCount,
         logoutCount: resolvedLogoutCount,
+        floatingWindowCount: isFullResumeWithoutCooldown || isAdminUnlocked || isAdminViolationReset
+          ? (remote.floatingWindowCount || 0)
+          : Math.max(localLatest.floatingWindowCount || 0, remote.floatingWindowCount || 0),
         unlockCooldownUntil: resolvedCooldownUntil,
-        violationsCount: isAdminUnlocked || isAdminViolationReset || isAdminActionChanged
+        submittedAt: isOperatorResumedFromDone ? undefined : localLatest.submittedAt,
+        violationsCount: isOperatorResumedFromDone || isAdminUnlocked || isAdminViolationReset || isAdminActionChanged
           ? (remote.violationsCount || 0)
           : Math.max(localLatest.violationsCount || 0, remote.violationsCount || 0),
         extraTimeMinutes: Math.max(localLatest.extraTimeMinutes || 0, remote.extraTimeMinutes || 0),
         timeRemainingSeconds: nextTimeRemaining,
+        currentQuestionIndex: isOperatorResumedFromDone
+          ? Math.max(0, remote.currentQuestionIndex ?? localLatest.currentQuestionIndex ?? 0)
+          : localLatest.currentQuestionIndex,
         adminActionAt: remote.adminActionAt || localLatest.adminActionAt,
-        answers: localAnswersRef.current, // NEVER overwrite student's typed answers
+        answers: effectiveAnswers,
       };
 
       sessionRef.current = adminUpdatedSession;
       onUpdateSession(adminUpdatedSession, { skipSupabaseMirror: true });
 
-      if (isAdminExtraTime && nextTimeRemaining > 0) {
+      if ((isAdminExtraTime || isOperatorResumedFromDone) && nextTimeRemaining > 0) {
         setTimeRemaining(nextTimeRemaining);
+      }
+      if (isOperatorResumedFromDone) {
+        setCurrentQuestionIndex(Math.max(0, adminUpdatedSession.currentQuestionIndex || 0));
       }
 
       if (!adminUpdatedSession.isLocked && adminUpdatedSession.status !== 'locked') {
         const startedNow = adminUpdatedSession.status === 'in_progress';
-        if (startedNow) setHasStarted(true);
+        if (startedNow) {
+          setJustCompletedExamId(null);
+          setHasStarted(true);
+        }
         const activeCooldownMs =
           typeof adminUpdatedSession.unlockCooldownUntil === 'number' &&
           adminUpdatedSession.unlockCooldownUntil > Date.now()
             ? adminUpdatedSession.unlockCooldownUntil
             : null;
         setCooldownUntil(activeCooldownMs);
+        removePendingSubmission(student.nis, exam.id);
         persistExamSnapshotLocally(adminUpdatedSession, startedNow);
         setViolationAlert(null);
         setUnlockCheckNotice(null);
+        if (isFullResumeWithoutCooldown) {
+          setLocalResumeNotice(OPERATOR_RESUME_APPROVAL_MESSAGE);
+          void requestBrowserFullscreen();
+          return { unlocked: true, statusText: OPERATOR_RESUME_APPROVAL_MESSAGE };
+        }
         if (isAdminUnlocked || isAdminViolationReset) {
           return { unlocked: true, statusText: 'Kunci ujian telah dibuka oleh Operator!' };
         }
@@ -1509,7 +1600,7 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       if (adminUpdatedSession.isLocked || adminUpdatedSession.status === 'locked') {
         return {
           unlocked: false,
-          statusText: `Status di Supabase masih TERKUNCI (${adminUpdatedSession.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" di Dashboard Operator.`,
+          statusText: `Status di Supabase masih TERKUNCI (${adminUpdatedSession.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" atau "Izinkan Lanjutkan Ujian" di Dashboard Operator.`,
         };
       }
       return { unlocked: false };
@@ -1591,7 +1682,11 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
     if (!hydratedSession.isLocked && hydratedSession.status !== 'locked') {
       const startedNow = hydratedSession.status === 'in_progress';
       if (startedNow) {
+        setJustCompletedExamId(null);
         setHasStarted(true);
+      }
+      if (mergedResult.resumedByOperator) {
+        removePendingSubmission(student.nis, exam.id);
       }
       persistExamSnapshotLocally(hydratedSession, startedNow);
       setViolationAlert(null);
@@ -1603,6 +1698,12 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
           { ...hydratedSession, isOnline: true, lastHeartbeat: Date.now() },
           questions.length
         );
+      }
+
+      if (mergedResult.resumedByOperator) {
+        setLocalResumeNotice(OPERATOR_RESUME_APPROVAL_MESSAGE);
+        void requestBrowserFullscreen();
+        return { unlocked: true, statusText: OPERATOR_RESUME_APPROVAL_MESSAGE };
       }
 
       if (unlockedOrReset) {
@@ -1617,19 +1718,28 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
       }
       return {
         unlocked: false,
-        statusText: `Status di Supabase masih TERKUNCI (${hydratedSession.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" di Dashboard Operator.`,
+        statusText: `Status di Supabase masih TERKUNCI (${hydratedSession.violationsCount}/${schoolSetting.maxViolations || 3} pelanggaran). Pastikan Operator sudah menekan tombol "Buka Kunci" atau "Izinkan Lanjutkan Ujian" di Dashboard Operator.`,
       };
     }
 
     return { unlocked: false };
   };
 
-  // 1. Extreme Local-First Mount Check: ONLY query Supabase on mount if student is LOCKED waiting for Operator unlock.
+  // 1. Extreme Local-First Mount Check: ONLY query Supabase on mount if student is LOCKED or was auto-submitted by violation
+  // waiting for Coordinator/Operator approval ("Izinkan Lanjutkan Ujian").
   // Active `in_progress` exams and `not_started` cards read straight from `localStorage` (0 Supabase SELECTs on page refresh).
   useEffect(() => {
     if (!isSupabaseConfigured || !student.nis || !exam.id) return;
     const current = sessionRef.current;
-    const needsRemoteReconcile = Boolean(current.isLocked || current.status === 'locked');
+    const wasStoppedByViolation =
+      isSessionCompleted(current.status) &&
+      (current.violationsCount > 0 ||
+        (current.floatingWindowCount || 0) >= 3 ||
+        (current.logoutCount || 0) >= 3 ||
+        Boolean(current.lockReason));
+    const needsRemoteReconcile = Boolean(
+      current.isLocked || current.status === 'locked' || wasStoppedByViolation
+    );
     if (!needsRemoteReconcile) return;
 
     let cancelled = false;
@@ -4281,6 +4391,44 @@ export const SiswaExamView: React.FC<SiswaExamViewProps> = ({
             >
               <Maximize className="w-4 h-4 shrink-0" />
               <span>Aktifkan Layar Penuh &amp; Lanjutkan</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Polite Notification Banner when Coordinator/Operator Approves Exam Resume */}
+      {(localResumeNotice || operatorResumeNotice) && (
+        <div className="bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 shadow-xs">
+          <div className="flex items-start sm:items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="font-medium leading-snug">
+              {localResumeNotice || operatorResumeNotice}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+            {!isFullscreen && isFullscreenSupported() && (
+              <button
+                type="button"
+                onClick={() => {
+                  markInternalInteraction();
+                  void requestBrowserFullscreen();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors cursor-pointer"
+              >
+                <Maximize className="w-3 h-3" />
+                <span>Layar Penuh</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLocalResumeNotice(null);
+                onDismissOperatorResumeNotice?.();
+              }}
+              className="text-emerald-700 hover:text-emerald-950 p-0.5 rounded cursor-pointer shrink-0"
+              aria-label="Tutup pemberitahuan persetujuan lanjutkan ujian"
+            >
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
