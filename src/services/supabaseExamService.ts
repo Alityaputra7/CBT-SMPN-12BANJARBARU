@@ -3687,9 +3687,11 @@ export async function fetchExamSchedulesFromSupabase(options?: {
     if (error) {
       const exactMessage = formatSupabaseError(error);
       console.warn('[Supabase] fetchExamSchedules failed:', exactMessage);
-      const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
-      if (Array.isArray(stale)) {
-        return { schedules: stale, fromCache: true };
+      if (!options?.forceRefresh) {
+        const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+        if (Array.isArray(stale)) {
+          return { schedules: deduplicateExamSchedules(stale), fromCache: true };
+        }
       }
       return { schedules: null, error: exactMessage };
     }
@@ -3704,9 +3706,11 @@ export async function fetchExamSchedulesFromSupabase(options?: {
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.warn('[Supabase] fetchExamSchedules network error:', exactMessage);
-    const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
-    if (Array.isArray(stale)) {
-      return { schedules: deduplicateExamSchedules(stale), fromCache: true };
+    if (!options?.forceRefresh) {
+      const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
+      if (Array.isArray(stale)) {
+        return { schedules: deduplicateExamSchedules(stale), fromCache: true };
+      }
     }
     return { schedules: null, error: exactMessage };
   }
@@ -4131,52 +4135,88 @@ export async function upsertQuestionToSupabase(
 }
 
 export async function upsertMultipleQuestionsToSupabase(
-  questions: Question[]
-): Promise<{ success: boolean; error?: string; skipped?: boolean; tableMissing?: boolean }> {
+  questions: Question[],
+  options?: {
+    chunkSize?: number;
+    onProgress?: (uploaded: number, total: number) => void;
+  }
+): Promise<{
+  success: boolean;
+  uploadedCount?: number;
+  totalCount?: number;
+  error?: string;
+  skipped?: boolean;
+  tableMissing?: boolean;
+}> {
   if (!isSupabaseConfigured || !supabase) {
     return {
       success: false,
       skipped: true,
+      uploadedCount: 0,
+      totalCount: questions?.length || 0,
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
     };
   }
   if (!questions || questions.length === 0) {
-    return { success: true };
+    return { success: true, uploadedCount: 0, totalCount: 0 };
   }
+
+  // Deduplicate by question ID so PostgreSQL ON CONFLICT (id) never sees duplicate IDs in one batch
+  const dedupedById = new Map<string, Question>();
+  for (const q of questions) {
+    if (!q || !q.id) continue;
+    dedupedById.set(String(q.id).trim(), { ...q, id: String(q.id).trim() });
+  }
+  const uniqueQuestions = Array.from(dedupedById.values());
+  const totalCount = uniqueQuestions.length;
+  let uploadedCount = 0;
 
   try {
     const client = supabase;
-    // Chunk upserts (max 15 rows per batch with 300ms pause) so compressed base64 images never hit payload/connection caps
-    const CHUNK_SIZE = 15;
-    for (let i = 0; i < questions.length; i += CHUNK_SIZE) {
-      const batchRows = questions.slice(i, i + CHUNK_SIZE).map(mapQuestionToSupabaseRow);
+    // Chunk upserts (default 20 rows per batch with 200ms pause) so base64 images never hit payload/connection caps
+    const CHUNK_SIZE = Math.max(5, Math.min(50, options?.chunkSize ?? 20));
+    options?.onProgress?.(0, totalCount);
+
+    for (let i = 0; i < totalCount; i += CHUNK_SIZE) {
+      const slice = uniqueQuestions.slice(i, i + CHUNK_SIZE);
+      const batchRows = slice.map(mapQuestionToSupabaseRow);
       const { error } = await withNetworkRetry(
         async () =>
           client
             .from('cbt_questions')
             .upsert(batchRows, { onConflict: 'id' }),
-        4
+        3
       );
 
       if (error) {
         if (isMissingQuestionsTableError(error)) {
-          return { success: false, skipped: true, tableMissing: true };
+          return {
+            success: false,
+            skipped: true,
+            tableMissing: true,
+            uploadedCount,
+            totalCount,
+            error: 'Tabel public.cbt_questions belum tersedia di database Supabase.',
+          };
         }
         const exactMessage = formatSupabaseError(error);
         console.error('[Supabase] upsertMultipleQuestions failed:', exactMessage);
-        return { success: false, error: exactMessage };
+        return { success: false, uploadedCount, totalCount, error: exactMessage };
       }
 
-      if (i + CHUNK_SIZE < questions.length) {
-        await waitMs(300);
+      uploadedCount += slice.length;
+      options?.onProgress?.(uploadedCount, totalCount);
+
+      if (i + CHUNK_SIZE < totalCount) {
+        await waitMs(200);
       }
     }
     invalidateQuestionsCache();
-    return { success: true };
+    return { success: true, uploadedCount, totalCount };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.error('[Supabase] upsertMultipleQuestions network error:', exactMessage);
-    return { success: false, error: exactMessage };
+    return { success: false, uploadedCount, totalCount, error: exactMessage };
   }
 }
 

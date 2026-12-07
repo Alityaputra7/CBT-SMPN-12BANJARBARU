@@ -226,12 +226,24 @@ export default function App() {
     return reconciled.questionBank;
   });
   const [exams, setExams] = useState<ExamSchedule[]>(() => {
-    const loaded = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
     if (isSupabaseConfigured) {
       // Single Source of Truth is Supabase `cbt_exam_schedules`.
-      // Never auto-merge INITIAL_EXAMS or seed schedule injectors into state/database!
-      return Array.isArray(loaded) ? deduplicateExamSchedules(loaded) : [];
+      // Only read cached localStorage during an active mid-flight student exam reload;
+      // on Login / Operator / Guru startup, begin empty and load strictly from Supabase!
+      const persistedStudent = loadPersistedStudentSession();
+      const isMidFlightStudentReload = Boolean(
+        persistedStudent &&
+          persistedStudent.active_exam_id &&
+          persistedStudent.has_started &&
+          !persistedStudent.is_locked
+      );
+      if (isMidFlightStudentReload) {
+        const cached = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
+        return Array.isArray(cached) ? deduplicateExamSchedules(cached) : [];
+      }
+      return [];
     }
+    const loaded = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
     if (loaded !== null && Array.isArray(loaded)) {
       return deduplicateExamSchedules(loaded);
     }

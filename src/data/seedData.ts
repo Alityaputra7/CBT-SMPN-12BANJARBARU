@@ -460,8 +460,7 @@ export function reconcileOfficialMathQuestions(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasOfficialVii = existingIds.has('mtk-vii-1');
@@ -478,11 +477,9 @@ export function reconcileOfficialMathQuestions(
 
   const officialMathIds = new Set(MTK_ALL_OFFICIAL_QUESTIONS.map(q => q.id));
   const remainingQuestions = safeBank.questions.filter(q => {
-    // Drop legacy generic seed math questions (mtk-1 .. mtk-26)
     if (/^mtk-\d+$/.test(q.id) && (q.subjectId === 'sbj-mat' || q.bankId === 'qbank-mat')) {
       return false;
     }
-    // Deduplicate against incoming official IDs
     if (officialMathIds.has(q.id)) {
       return false;
     }
@@ -491,32 +488,20 @@ export function reconcileOfficialMathQuestions(
 
   const mergedQuestions = [...MTK_ALL_OFFICIAL_QUESTIONS, ...remainingQuestions];
 
-  const updatedExams = safeExams.map(ex => {
-    if (ex.id === 'ex-mat-2026' || (ex.subjectId === 'sbj-mat' && ex.totalQuestions === 26)) {
-      return {
-        ...ex,
-        totalQuestions: 20,
-      };
-    }
-    return ex;
-  });
-
   return {
     questionBank: {
       ...safeBank,
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }
 
 /**
- * Reconciles cached localStorage / server-disk questionBank & exams with the 5 verbatim
- * Kelas VII official banks (IPS 30, Bahasa Indonesia 30, IPA 25, Bahasa Inggris 21, PPKn 30)
- * and ensures legacy IPA/IPS/BIG seed questions are scoped to Kelas VIII & IX so they never
- * bleed into Kelas VII exams, while preserving all custom teacher questions and other subjects.
+ * Reconciles cached questionBank with the 5 verbatim Kelas VII official banks.
+ * Never auto-seeds or mutates exam schedules (Supabase `cbt_exam_schedules` is the Single Source of Truth).
  */
 export function reconcileOfficialGrade7Banks(
   loadedBank?: QuestionBank | null,
@@ -524,8 +509,7 @@ export function reconcileOfficialGrade7Banks(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasAllGrade7Markers =
@@ -541,11 +525,7 @@ export function reconcileOfficialGrade7Banks(
       (q.classId === 'all' || q.grade === 'Semua')
   );
 
-  const existingExamIds = new Set(safeExams.map(e => e.id));
-  const hasBinAndPpknSchedules =
-    existingExamIds.has('ex-bin-2026') && existingExamIds.has('ex-ppkn-2026');
-
-  if (hasAllGrade7Markers && !hasLegacyUnscopedForGrade7 && hasBinAndPpknSchedules) {
+  if (hasAllGrade7Markers && !hasLegacyUnscopedForGrade7) {
     return {
       questionBank: safeBank,
       exams: safeExams,
@@ -555,7 +535,6 @@ export function reconcileOfficialGrade7Banks(
 
   const incomingIds = new Set(GRADE_7_UPLOADED_OFFICIAL_QUESTIONS.map(q => q.id));
 
-  // Scope legacy generic IPA/IPS/BIG seed questions to Kelas VIII & IX, and deduplicate incoming IDs
   const preservedQuestions = safeBank.questions
     .filter(q => !incomingIds.has(q.id))
     .map(q => {
@@ -574,44 +553,20 @@ export function reconcileOfficialGrade7Banks(
 
   const mergedQuestions = [...GRADE_7_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
 
-  // Update existing schedule counts & ensure Bahasa Indonesia + PPKn schedules exist
-  const updatedExams = safeExams.map(ex => {
-    if (ex.id === 'ex-ips-2026' && ex.totalQuestions === 38) {
-      return { ...ex, totalQuestions: 30 };
-    }
-    if (ex.id === 'ex-big-2026' && ex.totalQuestions === 25) {
-      return { ...ex, totalQuestions: 21 };
-    }
-    return ex;
-  });
-
-  const requiredNewExamIds = ['ex-bin-2026', 'ex-ppkn-2026'];
-  for (const reqId of requiredNewExamIds) {
-    if (!existingExamIds.has(reqId)) {
-      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
-      if (template) {
-        updatedExams.push(template);
-      }
-    }
-  }
-
   return {
     questionBank: {
       ...safeBank,
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }
 
 /**
- * Reconciles cached localStorage / server-disk questionBank & exams with the 5 verbatim
- * Kelas VIII official banks (IPS 30, Bahasa Indonesia 30, IPA 25, Bahasa Inggris 21, PPKn 30)
- * and ensures legacy generic IPA/IPS/BIG seed questions are narrowed to Kelas IX only so they
- * never bleed into Kelas VIII exams, while ensuring Bahasa Indonesia & PPKn schedules include
- * Kelas VIII-A & VIII-B and preserving all custom teacher questions and other subjects.
+ * Reconciles cached questionBank with the 5 verbatim Kelas VIII official banks.
+ * Never auto-seeds or mutates exam schedules (Supabase `cbt_exam_schedules` is the Single Source of Truth).
  */
 export function reconcileOfficialGrade8Banks(
   loadedBank?: QuestionBank | null,
@@ -619,8 +574,7 @@ export function reconcileOfficialGrade8Banks(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasAllGrade8Markers =
@@ -640,13 +594,7 @@ export function reconcileOfficialGrade8Banks(
         (q.grade || '').split(',').some(g => g.trim().toUpperCase() === 'VIII'))
   );
 
-  const binExam = safeExams.find(e => e.id === 'ex-bin-2026');
-  const ppknExam = safeExams.find(e => e.id === 'ex-ppkn-2026');
-  const hasGrade8InBinAndPpknSchedules =
-    Boolean(binExam?.targetClassIds?.includes('cls-8a') && binExam?.targetClassIds?.includes('cls-8b')) &&
-    Boolean(ppknExam?.targetClassIds?.includes('cls-8a') && ppknExam?.targetClassIds?.includes('cls-8b'));
-
-  if (hasAllGrade8Markers && !hasLegacyBleedingIntoGrade8 && hasGrade8InBinAndPpknSchedules) {
+  if (hasAllGrade8Markers && !hasLegacyBleedingIntoGrade8) {
     return {
       questionBank: safeBank,
       exams: safeExams,
@@ -656,7 +604,6 @@ export function reconcileOfficialGrade8Banks(
 
   const incomingIds = new Set(GRADE_8_UPLOADED_OFFICIAL_QUESTIONS.map(q => q.id));
 
-  // Narrow legacy generic IPA/IPS/BIG seed questions to Kelas IX only, and deduplicate incoming Grade 8 IDs
   const preservedQuestions = safeBank.questions
     .filter(q => !incomingIds.has(q.id))
     .map(q => {
@@ -679,63 +626,20 @@ export function reconcileOfficialGrade8Banks(
 
   const mergedQuestions = [...GRADE_8_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
 
-  const ensureGrade8Classes = (ex: ExamSchedule): ExamSchedule => {
-    const classIds = Array.isArray(ex.targetClassIds) ? [...ex.targetClassIds] : [];
-    const classNames = Array.isArray(ex.targetClassNames) ? [...ex.targetClassNames] : [];
-    let changed = false;
-    if (!classIds.includes('cls-8a')) {
-      classIds.push('cls-8a');
-      changed = true;
-    }
-    if (!classIds.includes('cls-8b')) {
-      classIds.push('cls-8b');
-      changed = true;
-    }
-    if (!classNames.includes('VIII-A')) {
-      classNames.push('VIII-A');
-      changed = true;
-    }
-    if (!classNames.includes('VIII-B')) {
-      classNames.push('VIII-B');
-      changed = true;
-    }
-    return changed ? { ...ex, targetClassIds: classIds, targetClassNames: classNames } : ex;
-  };
-
-  const existingExamIds = new Set(safeExams.map(e => e.id));
-  const updatedExams = safeExams.map(ex => {
-    if (ex.id === 'ex-bin-2026' || ex.id === 'ex-ppkn-2026') {
-      return ensureGrade8Classes(ex);
-    }
-    return ex;
-  });
-
-  for (const reqId of ['ex-bin-2026', 'ex-ppkn-2026']) {
-    if (!existingExamIds.has(reqId)) {
-      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
-      if (template) {
-        updatedExams.push(template);
-      }
-    }
-  }
-
   return {
     questionBank: {
       ...safeBank,
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }
 
 /**
- * Reconciles cached localStorage / server-disk questionBank & exams with the 4 verbatim
- * Kelas IX official banks (IPS 30, Bahasa Indonesia 30, Bahasa Inggris 21, PPKn 30),
- * replaces legacy generic IPS/BIG seed questions (ips-1..38, big-1..25) that were previously
- * serving Kelas IX so they never bleed into the new verbatim Kelas IX exams, keeps IPA IX intact,
- * and ensures Bahasa Indonesia & PPKn schedules include Kelas IX.
+ * Reconciles cached questionBank with the 4 verbatim Kelas IX official banks.
+ * Never auto-seeds or mutates exam schedules (Supabase `cbt_exam_schedules` is the Single Source of Truth).
  */
 export function reconcileOfficialGrade9Banks(
   loadedBank?: QuestionBank | null,
@@ -743,8 +647,7 @@ export function reconcileOfficialGrade9Banks(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasAllGrade9Markers =
@@ -755,13 +658,7 @@ export function reconcileOfficialGrade9Banks(
 
   const hasLegacyIpsOrBig = safeBank.questions.some(q => /^(ips|big)-\d+$/.test(q.id));
 
-  const binExam = safeExams.find(e => e.id === 'ex-bin-2026');
-  const ppknExam = safeExams.find(e => e.id === 'ex-ppkn-2026');
-  const hasGrade9InBinAndPpknSchedules =
-    Boolean(binExam?.targetClassIds?.includes('cls-9')) &&
-    Boolean(ppknExam?.targetClassIds?.includes('cls-9'));
-
-  if (hasAllGrade9Markers && !hasLegacyIpsOrBig && hasGrade9InBinAndPpknSchedules) {
+  if (hasAllGrade9Markers && !hasLegacyIpsOrBig) {
     return {
       questionBank: safeBank,
       exams: safeExams,
@@ -771,44 +668,11 @@ export function reconcileOfficialGrade9Banks(
 
   const incomingIds = new Set(GRADE_9_UPLOADED_OFFICIAL_QUESTIONS.map(q => q.id));
 
-  // Remove legacy generic ips-1..38 & big-1..25 (now fully replaced across VII, VIII, IX) and deduplicate incoming Grade 9 IDs
   const preservedQuestions = safeBank.questions.filter(
     q => !incomingIds.has(q.id) && !/^(ips|big)-\d+$/.test(q.id)
   );
 
   const mergedQuestions = [...GRADE_9_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
-
-  const ensureGrade9Class = (ex: ExamSchedule): ExamSchedule => {
-    const classIds = Array.isArray(ex.targetClassIds) ? [...ex.targetClassIds] : [];
-    const classNames = Array.isArray(ex.targetClassNames) ? [...ex.targetClassNames] : [];
-    let changed = false;
-    if (!classIds.includes('cls-9')) {
-      classIds.push('cls-9');
-      changed = true;
-    }
-    if (!classNames.includes('IX')) {
-      classNames.push('IX');
-      changed = true;
-    }
-    return changed ? { ...ex, targetClassIds: classIds, targetClassNames: classNames } : ex;
-  };
-
-  const existingExamIds = new Set(safeExams.map(e => e.id));
-  const updatedExams = safeExams.map(ex => {
-    if (ex.id === 'ex-bin-2026' || ex.id === 'ex-ppkn-2026') {
-      return ensureGrade9Class(ex);
-    }
-    return ex;
-  });
-
-  for (const reqId of ['ex-bin-2026', 'ex-ppkn-2026']) {
-    if (!existingExamIds.has(reqId)) {
-      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
-      if (template) {
-        updatedExams.push(template);
-      }
-    }
-  }
 
   return {
     questionBank: {
@@ -816,17 +680,14 @@ export function reconcileOfficialGrade9Banks(
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }
 
 /**
- * Reconciles cached localStorage / server-disk questionBank & exams with the 10 newly uploaded
- * verbatim official banks: PAI (VII/VIII/IX = 90), BTQ (VII/VIII/IX = 90), PJOK (VII/VIII/IX = 106),
- * and IPA IX (25). Replaces all remaining legacy generic IPA/PAI/PJOK seed questions (ipa-*, pai-*, pjok-*),
- * ensures ex-btq-2026 exists, and updates ex-pai-2026 (30) and ex-pjok-2026 (36) question counts without
- * clobbering previously uploaded banks or custom teacher questions.
+ * Reconciles cached questionBank with the 10 verbatim official banks (PAI, BTQ, PJOK, IPA IX).
+ * Never auto-seeds or mutates exam schedules (Supabase `cbt_exam_schedules` is the Single Source of Truth).
  */
 export function reconcileOfficialPaiBtqPjokIpa9Banks(
   loadedBank?: QuestionBank | null,
@@ -834,8 +695,7 @@ export function reconcileOfficialPaiBtqPjokIpa9Banks(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasAllMarkers =
@@ -852,15 +712,7 @@ export function reconcileOfficialPaiBtqPjokIpa9Banks(
 
   const hasLegacyGenericBanks = safeBank.questions.some(q => /^(ipa|pai|pjok)-\d+$/.test(q.id));
 
-  const paiExam = safeExams.find(e => e.id === 'ex-pai-2026');
-  const btqExam = safeExams.find(e => e.id === 'ex-btq-2026');
-  const pjokExam = safeExams.find(e => e.id === 'ex-pjok-2026');
-  const schedulesUpToDate =
-    Boolean(btqExam) &&
-    paiExam?.totalQuestions === 30 &&
-    pjokExam?.totalQuestions === 36;
-
-  if (hasAllMarkers && !hasLegacyGenericBanks && schedulesUpToDate) {
+  if (hasAllMarkers && !hasLegacyGenericBanks) {
     return {
       questionBank: safeBank,
       exams: safeExams,
@@ -876,42 +728,20 @@ export function reconcileOfficialPaiBtqPjokIpa9Banks(
 
   const mergedQuestions = [...PAI_BTQ_PJOK_IPA9_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
 
-  const existingExamIds = new Set(safeExams.map(e => e.id));
-  const updatedExams = safeExams.map(ex => {
-    if (ex.id === 'ex-pai-2026' && ex.totalQuestions !== 30) {
-      return { ...ex, totalQuestions: 30 };
-    }
-    if (ex.id === 'ex-pjok-2026' && ex.totalQuestions !== 36) {
-      return { ...ex, totalQuestions: 36 };
-    }
-    return ex;
-  });
-
-  for (const reqId of ['ex-pai-2026', 'ex-btq-2026', 'ex-pjok-2026']) {
-    if (!existingExamIds.has(reqId)) {
-      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
-      if (template) {
-        updatedExams.push(template);
-      }
-    }
-  }
-
   return {
     questionBank: {
       ...safeBank,
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }
 
 /**
- * Reconciles cached localStorage / server-disk questionBank & exams with the 6 newly uploaded
- * verbatim official banks: Informatika (VII=30, VIII=40, IX=31 => 101) and Prakarya (VII=30,
- * VIII=30, IX=29 => 89), totaling 190 questions, and ensures ex-inf-2026 & ex-seni-2026
- * schedules exist without clobbering existing official banks or custom teacher questions.
+ * Reconciles cached questionBank with the 6 verbatim official banks (Informatika & Prakarya).
+ * Never auto-seeds or mutates exam schedules (Supabase `cbt_exam_schedules` is the Single Source of Truth).
  */
 export function reconcileOfficialInfPrakaryaBanks(
   loadedBank?: QuestionBank | null,
@@ -919,8 +749,7 @@ export function reconcileOfficialInfPrakaryaBanks(
 ): { questionBank: QuestionBank; exams: ExamSchedule[]; migrated: boolean } {
   const safeBank: QuestionBank =
     loadedBank && Array.isArray(loadedBank.questions) ? loadedBank : INITIAL_QUESTION_BANK;
-  const safeExams: ExamSchedule[] =
-    Array.isArray(loadedExams) && loadedExams.length > 0 ? loadedExams : INITIAL_EXAMS;
+  const safeExams: ExamSchedule[] = Array.isArray(loadedExams) ? loadedExams : [];
 
   const existingIds = new Set(safeBank.questions.map(q => q.id));
   const hasAllMarkers =
@@ -934,11 +763,7 @@ export function reconcileOfficialInfPrakaryaBanks(
     existingIds.has('pky-ix-1') &&
     existingIds.has('pky-ix-29');
 
-  const existingExamIds = new Set(safeExams.map(e => e.id));
-  const hasInfAndPrakaryaSchedules =
-    existingExamIds.has('ex-inf-2026') && existingExamIds.has('ex-seni-2026');
-
-  if (hasAllMarkers && hasInfAndPrakaryaSchedules) {
+  if (hasAllMarkers) {
     return {
       questionBank: safeBank,
       exams: safeExams,
@@ -950,23 +775,13 @@ export function reconcileOfficialInfPrakaryaBanks(
   const preservedQuestions = safeBank.questions.filter(q => !incomingIds.has(q.id));
   const mergedQuestions = [...INF_PRAKARYA_UPLOADED_OFFICIAL_QUESTIONS, ...preservedQuestions];
 
-  const updatedExams = [...safeExams];
-  for (const reqId of ['ex-inf-2026', 'ex-seni-2026']) {
-    if (!existingExamIds.has(reqId)) {
-      const template = OFFICIAL_EXAM_SCHEDULES_ALL.find(e => e.id === reqId);
-      if (template) {
-        updatedExams.push(template);
-      }
-    }
-  }
-
   return {
     questionBank: {
       ...safeBank,
       totalQuestions: mergedQuestions.length,
       questions: mergedQuestions,
     },
-    exams: updatedExams,
+    exams: safeExams,
     migrated: true,
   };
 }

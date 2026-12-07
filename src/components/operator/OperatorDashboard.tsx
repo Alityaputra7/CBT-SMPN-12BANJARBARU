@@ -33,7 +33,8 @@ import {
   PlayCircle,
   Radio,
   Calculator,
-  Shuffle
+  Shuffle,
+  CloudUpload
 } from 'lucide-react';
 import { 
   Student, 
@@ -104,7 +105,8 @@ import {
   formatCooldownMMSS,
   syncMultipleSessionsWithDetails,
   fetchStudentSessionStatusFromSupabase,
-  fetchExamResultsWithStatusFromSupabase
+  fetchExamResultsWithStatusFromSupabase,
+  upsertMultipleQuestionsToSupabase
 } from '../../services/supabaseExamService';
 
 interface OperatorDashboardProps {
@@ -325,6 +327,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [showQuestionEditorModal, setShowQuestionEditorModal] = useState<boolean>(false);
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [selectedQIds, setSelectedQIds] = useState<string[]>([]);
+  const [showPushQuestionsModal, setShowPushQuestionsModal] = useState<boolean>(false);
+  const [isPushingQuestionsToSupabase, setIsPushingQuestionsToSupabase] = useState<boolean>(false);
+  const [pushQuestionsProgress, setPushQuestionsProgress] = useState<{
+    uploaded: number;
+    total: number;
+  } | null>(null);
+  const [questionBankToast, setQuestionBankToast] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Export Results Modal & Rekap Nilai Filter State (wajib 1 mata pelajaran spesifik)
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
@@ -829,6 +841,53 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       });
     } finally {
       setBusyScheduleId(null);
+    }
+  };
+
+  const handleConfirmPushAllQuestionsToSupabase = async () => {
+    if (isPushingQuestionsToSupabase) return;
+    const allLocalQuestions = questionBank.questions || [];
+    if (allLocalQuestions.length === 0) {
+      setQuestionBankToast({
+        type: 'error',
+        message: 'Bank soal lokal kosong — tidak ada butir soal untuk diunggah ke Supabase.',
+      });
+      setShowPushQuestionsModal(false);
+      return;
+    }
+
+    setIsPushingQuestionsToSupabase(true);
+    setPushQuestionsProgress({ uploaded: 0, total: allLocalQuestions.length });
+    setQuestionBankToast(null);
+    try {
+      const res = await upsertMultipleQuestionsToSupabase(allLocalQuestions, {
+        chunkSize: 20,
+        onProgress: (uploaded, total) => {
+          setPushQuestionsProgress({ uploaded, total });
+        },
+      });
+
+      if (!res.success) {
+        setQuestionBankToast({
+          type: 'error',
+          message: `Gagal mengunggah bank soal ke Supabase (${res.uploadedCount || 0}/${res.totalCount || allLocalQuestions.length} terunggah): ${res.error || 'Koneksi bermasalah'}`,
+        });
+        return;
+      }
+
+      const uploadedTotal = res.uploadedCount ?? allLocalQuestions.length;
+      onAddAuditLog(
+        'PUSH_BANK_SOAL_SUPABASE',
+        `Mengunggah ${uploadedTotal} butir soal lokal ke tabel cbt_questions Supabase`
+      );
+      setQuestionBankToast({
+        type: 'success',
+        message: `Berhasil mengunggah ${uploadedTotal} butir soal lokal (beserta gambar, opsi, dan kunci jawaban) ke tabel cbt_questions Supabase!`,
+      });
+      setShowPushQuestionsModal(false);
+    } finally {
+      setIsPushingQuestionsToSupabase(false);
+      setPushQuestionsProgress(null);
     }
   };
 
@@ -2417,13 +2476,31 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
+                type="button"
+                disabled={isPushingQuestionsToSupabase || questionBank.questions.length === 0}
+                onClick={() => setShowPushQuestionsModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 rounded-lg transition-colors shadow-sm cursor-pointer"
+                title="Unggah seluruh butir soal dari cache lokal browser langsung ke tabel cbt_questions di database Supabase"
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                <span>
+                  {isPushingQuestionsToSupabase && pushQuestionsProgress
+                    ? `Mengunggah ${pushQuestionsProgress.uploaded}/${pushQuestionsProgress.total}...`
+                    : 'Push Semua Bank Soal Lokal ke Supabase'}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   onUpdateQuestionBank({
                     ...questionBank,
                     totalQuestions: questionBank.questions.length,
                     weightSchemaVersion: 2
                   });
-                  alert(`Berhasil menyinkronkan ${questionBank.questions.length} butir soal (beserta seluruh skor manual/kustom) ke semua jadwal ujian siswa.`);
+                  setQuestionBankToast({
+                    type: 'success',
+                    message: `Berhasil menyinkronkan ${questionBank.questions.length} butir soal (beserta seluruh skor manual/kustom) ke jadwal ujian siswa.`
+                  });
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
                 title="Sinkronkan butir soal dan bobot skor terbaru ke lembar ujian siswa tanpa menimpa skor manual"
@@ -2432,6 +2509,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                 Update Soal ke Ujian
               </button>
               <button
+                type="button"
                 onClick={() => setShowQuestionImportModal(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer"
               >
@@ -2439,6 +2517,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                 Impor Soal (CSV / Excel / Word)
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setEditingQuestion(null);
                   setShowQuestionEditorModal(true);
@@ -2450,6 +2529,32 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {questionBankToast && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-start justify-between gap-3 ${
+                questionBankToast.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {questionBankToast.type === 'success' ? (
+                  <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                )}
+                <span className="font-medium leading-relaxed">{questionBankToast.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuestionBankToast(null)}
+                className="text-[11px] font-semibold opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
 
           {/* Filter Mapel & Kelas */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs">
@@ -4250,6 +4355,85 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     {busyScheduleId === deleteConfirmExam.id
                       ? 'Menghapus...'
                       : 'Ya, Hapus Permanen'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation & Live Progress Modal: Push Semua Bank Soal Lokal ke Supabase */}
+      {showPushQuestionsModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="bg-indigo-700 px-5 py-3.5 text-white flex items-center gap-2.5">
+              <CloudUpload className="w-5 h-5 shrink-0" />
+              <div>
+                <h3 className="text-sm font-bold">Push Semua Bank Soal Lokal ke Supabase</h3>
+                <p className="text-[11px] text-indigo-100">
+                  Unggah seluruh soal dari cache browser ke tabel cbt_questions
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                Sistem akan mengunggah <strong className="text-slate-900">{questionBank.questions.length} butir soal</strong> beserta gambar soal, opsi jawaban, bobot nilai, dan kunci jawaban ke tabel <code className="font-mono text-indigo-700 bg-indigo-50 px-1 rounded">public.cbt_questions</code> di database Supabase aktif secara bertahap (20 soal per batch).
+              </p>
+
+              {pushQuestionsProgress && (
+                <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-900">
+                    <span>Mengunggah ke Supabase...</span>
+                    <span className="font-mono">
+                      {pushQuestionsProgress.uploaded} / {pushQuestionsProgress.total} (
+                      {pushQuestionsProgress.total > 0
+                        ? Math.round((pushQuestionsProgress.uploaded / pushQuestionsProgress.total) * 100)
+                        : 0}
+                      %)
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-indigo-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-indigo-600 transition-all duration-200"
+                      style={{
+                        width: `${
+                          pushQuestionsProgress.total > 0
+                            ? Math.min(100, Math.round((pushQuestionsProgress.uploaded / pushQuestionsProgress.total) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {!isSupabaseConfigured && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
+                  Konfigurasi Supabase belum aktif: {supabaseConfigError || 'Periksa URL & Key Supabase.'}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isPushingQuestionsToSupabase}
+                  onClick={() => setShowPushQuestionsModal(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isPushingQuestionsToSupabase || !isSupabaseConfigured || questionBank.questions.length === 0}
+                  onClick={() => void handleConfirmPushAllQuestionsToSupabase()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>
+                    {isPushingQuestionsToSupabase
+                      ? 'Sedang Mengunggah...'
+                      : `Ya, Push ${questionBank.questions.length} Soal`}
                   </span>
                 </button>
               </div>
