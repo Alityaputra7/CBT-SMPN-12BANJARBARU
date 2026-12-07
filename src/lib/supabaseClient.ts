@@ -1,23 +1,28 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-const envMeta =
-  (typeof import.meta !== 'undefined' &&
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env) ||
-  {};
+// Official active Supabase project (public browser URL + publishable key)
+export const ACTIVE_SUPABASE_PROJECT_REF = 'vtmpnpdrzwnjwtlbxqyc';
+export const SUPABASE_URL = 'https://vtmpnpdrzwnjwtlbxqyc.supabase.co';
+export const SUPABASE_ANON_KEY = 'sb_publishable_nZBbvYFN3bcXlvF_8Xw-3g_L9IC-yvC';
 
-const rawUrlInput = (
-  envMeta.VITE_SUPABASE_URL ||
-  envMeta.NEXT_PUBLIC_SUPABASE_URL ||
-  ''
-).trim();
+const SUPABASE_PROJECT_MARKER_KEY = 'cbt_active_supabase_project_ref';
 
-const rawSupabaseAnonKey = (
-  envMeta.VITE_SUPABASE_ANON_KEY ||
-  envMeta.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  envMeta.VITE_SUPABASE_PUBLISHABLE_KEY ||
-  envMeta.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
-  ''
-).trim();
+function clearLegacyProjectBrowserCache(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const prevRef = window.localStorage.getItem(SUPABASE_PROJECT_MARKER_KEY);
+    if (prevRef !== ACTIVE_SUPABASE_PROJECT_REF) {
+      window.localStorage.removeItem('cbt_supabase_cache_schedules_v1');
+      window.localStorage.removeItem('cbt_supabase_cache_questions_v1');
+      window.localStorage.removeItem('cbt_supabase_cache_questions_student_v1');
+      window.localStorage.setItem(SUPABASE_PROJECT_MARKER_KEY, ACTIVE_SUPABASE_PROJECT_REF);
+    }
+  } catch {
+    // Ignore storage access errors safely
+  }
+}
+
+clearLegacyProjectBrowserCache();
 
 function sanitizeSupabaseOriginUrl(value: string): string | null {
   if (!value || value.includes('YOUR_PROJECT_REF')) return null;
@@ -36,28 +41,24 @@ function sanitizeSupabaseOriginUrl(value: string): string | null {
   }
 }
 
-const cleanSupabaseUrl = sanitizeSupabaseOriginUrl(rawUrlInput);
+const cleanSupabaseUrl = sanitizeSupabaseOriginUrl(SUPABASE_URL);
 
 let configError: string | null = null;
 
-if (!rawUrlInput) {
+if (!cleanSupabaseUrl) {
+  configError = 'Konfigurasi SUPABASE_URL tidak valid. Harus berupa URL https://<project-ref>.supabase.co.';
+} else if (!SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.includes('YOUR_SUPABASE_ANON_KEY')) {
+  configError = 'Konfigurasi SUPABASE_ANON_KEY belum diisi.';
+} else if (SUPABASE_ANON_KEY.startsWith('sb_secret_')) {
   configError =
-    'Environment variable VITE_SUPABASE_URL (atau NEXT_PUBLIC_SUPABASE_URL) belum diisi di Vercel / .env.';
-} else if (!cleanSupabaseUrl) {
-  configError = `VITE_SUPABASE_URL tidak valid ("${rawUrlInput.slice(0, 32)}..."). Harus berupa URL https://<project-ref>.supabase.co.`;
-} else if (!rawSupabaseAnonKey || rawSupabaseAnonKey.includes('YOUR_SUPABASE_ANON_KEY')) {
-  configError =
-    'Environment variable VITE_SUPABASE_ANON_KEY (atau NEXT_PUBLIC_SUPABASE_ANON_KEY) belum diisi.';
-} else if (rawSupabaseAnonKey.startsWith('sb_secret_')) {
-  configError =
-    'VITE_SUPABASE_ANON_KEY berisi Secret Key (sb_secret_...). Ganti dengan Anon / Publishable Key (eyJ... atau sb_publishable_...) di Vercel.';
+    'SUPABASE_ANON_KEY berisi Secret Key (sb_secret_...). Ganti dengan Anon / Publishable Key (eyJ... atau sb_publishable_...).';
 }
 
 let clientInstance: SupabaseClient | null = null;
 
 if (!configError && cleanSupabaseUrl) {
   try {
-    clientInstance = createClient(cleanSupabaseUrl, rawSupabaseAnonKey, {
+    clientInstance = createClient(cleanSupabaseUrl, SUPABASE_ANON_KEY, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
