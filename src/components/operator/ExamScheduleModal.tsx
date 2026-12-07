@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { X, Calendar, Clock, BookOpen, Layers, Check } from 'lucide-react';
+import { X, Calendar, KeyRound, RefreshCw, Copy, Check } from 'lucide-react';
 import { ExamSchedule, Subject, ClassRoom } from '../../types/cbt';
+import { generateScheduleToken, normalizeScheduleToken } from '../../utils/tokenGenerator';
 
 interface ExamScheduleModalProps {
   isOpen: boolean;
@@ -29,6 +30,10 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
   const [endTime, setEndTime] = useState<string>(initialExam?.endTime || '09:30');
   const [durationMinutes, setDurationMinutes] = useState<number>(initialExam?.durationMinutes || 90);
   const [kkm, setKkm] = useState<number>(initialExam?.kkm || 75);
+  const [token, setToken] = useState<string>(
+    () => normalizeScheduleToken(initialExam?.token) || generateScheduleToken()
+  );
+  const [copiedToken, setCopiedToken] = useState<boolean>(false);
   const [randomizeQuestions, setRandomizeQuestions] = useState<boolean>(initialExam?.randomizeQuestions ?? true);
   const [randomizeOptions, setRandomizeOptions] = useState<boolean>(initialExam?.randomizeOptions ?? true);
   const [status, setStatus] = useState<ExamSchedule['status']>(
@@ -60,6 +65,12 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
     if (isSaving) return;
     setSaveError(null);
 
+    const cleanToken = normalizeScheduleToken(token);
+    if (!cleanToken) {
+      setSaveError('Kode Unik / Token Ujian wajib 6 karakter huruf besar dan/atau angka (contoh: 7B9X2M).');
+      return;
+    }
+
     const sub = subjects.find(s => s.id === subjectId);
     const targetClassNames = targetClassIds
       .map(id => classes.find(c => c.id === id)?.name)
@@ -85,7 +96,7 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
       totalQuestions: initialExam?.totalQuestions,
       status,
       tokenRequired: true,
-      token: initialExam?.token,
+      token: cleanToken,
       shuffleSalt: initialExam?.shuffleSalt,
       isActive,
       updatedAt: new Date().toISOString()
@@ -119,7 +130,7 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
                 {initialExam ? 'Edit Jadwal Ujian' : 'Tambah Jadwal Ujian Mata Pelajaran'}
               </h3>
               <p className="text-xs text-slate-500">
-                Buat dan atur pelaksanaan ujian untuk semua mata pelajaran sekolah.
+                Buat dan atur pelaksanaan ujian beserta Token Akses 6 karakter untuk siswa.
               </p>
             </div>
           </div>
@@ -156,6 +167,57 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
               placeholder="Contoh: UAS Semester Ganjil - IPA Kelas 7 & 8"
               className="w-full px-3 py-2 border border-slate-300 rounded-lg outline-none font-semibold"
             />
+          </div>
+
+          {/* Mandatory 6-character Exam Access Token */}
+          <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-1.5">
+            <label className="flex items-center gap-1.5 font-bold text-indigo-950">
+              <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Kode Unik / Token Ujian (6 Karakter — Wajib untuk Login Siswa)</span>
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                required
+                maxLength={6}
+                value={token}
+                onChange={e =>
+                  setToken(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6))
+                }
+                placeholder="7B9X2M"
+                className="flex-1 px-3 py-2 bg-white border border-indigo-300 rounded-lg outline-none font-mono text-sm font-bold tracking-[0.25em] uppercase text-indigo-900 focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setToken(generateScheduleToken());
+                  setCopiedToken(false);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 rounded-lg font-semibold transition-colors cursor-pointer"
+                title="Buat token acak 6 karakter baru"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Acak</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof navigator !== 'undefined' && navigator.clipboard && token) {
+                    void navigator.clipboard.writeText(token).then(() => {
+                      setCopiedToken(true);
+                      setTimeout(() => setCopiedToken(false), 2000);
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-2 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 rounded-lg font-semibold transition-colors cursor-pointer"
+                title="Salin token"
+              >
+                {copiedToken ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <p className="text-[11px] text-indigo-800/80">
+              Siswa tidak dapat login tanpa memasukkan NIS dan 6 karakter token jadwal yang berstatus Aktif.
+            </p>
           </div>
 
           {/* Classes participating in this exam */}
@@ -257,7 +319,7 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
               <label className="block font-semibold text-slate-700 mb-1">Status Sesi</label>
               <select
                 value={status}
-                onChange={e => setStatus(e.target.value as any)}
+                onChange={e => setStatus(e.target.value as ExamSchedule['status'])}
                 className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white outline-none font-medium"
               >
                 <option value="ongoing">Berlangsung (Aktif)</option>
@@ -320,3 +382,4 @@ export const ExamScheduleModal: React.FC<ExamScheduleModalProps> = ({
     </div>
   );
 };
+

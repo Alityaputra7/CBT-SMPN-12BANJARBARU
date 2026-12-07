@@ -50,7 +50,11 @@ import {
   PackageScoringMode,
   isSessionCompleted
 } from '../../types/cbt';
-import { generateDynamicToken } from '../../utils/tokenGenerator';
+import {
+  generateDynamicToken,
+  generateScheduleToken,
+  normalizeScheduleToken
+} from '../../utils/tokenGenerator';
 import { EditTeacherModal } from './EditTeacherModal';
 import { AddTeacherModal } from './AddTeacherModal';
 import { EditStudentModal } from './EditStudentModal';
@@ -307,6 +311,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [showExamScheduleModal, setShowExamScheduleModal] = useState<boolean>(false);
   const [editingExamSchedule, setEditingExamSchedule] = useState<ExamSchedule | null>(null);
   const [shuffleConfirmExam, setShuffleConfirmExam] = useState<ExamSchedule | null>(null);
+  const [deleteConfirmExam, setDeleteConfirmExam] = useState<ExamSchedule | null>(null);
+  const [copiedScheduleTokenId, setCopiedScheduleTokenId] = useState<string | null>(null);
   const [saltFeedbackToast, setSaltFeedbackToast] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -762,19 +768,65 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     }
   };
 
-  const handleDeleteExam = async (exId: string, title: string) => {
-    if (!confirm(`Hapus jadwal ujian "${title}" secara permanen dari Supabase?`)) return;
-    setBusyScheduleId(exId);
+  const handleGenerateScheduleToken = async (ex: ExamSchedule) => {
+    if (busyScheduleId === ex.id) return;
+    const newToken = generateScheduleToken();
+    const updatedExam: ExamSchedule = {
+      ...ex,
+      token: newToken,
+      tokenRequired: true,
+      updatedAt: new Date().toISOString(),
+    };
+    setBusyScheduleId(ex.id);
+    setSaltFeedbackToast(null);
     try {
-      if (onDeleteExamSchedule) {
-        const res = await onDeleteExamSchedule(exId, title);
-        if (res.success) {
-          onAddAuditLog('HAPUS_JADWAL_UJIAN', `Menghapus jadwal ujian dari Supabase: ${title}`);
+      if (onSaveExamSchedule) {
+        const res = await onSaveExamSchedule(updatedExam);
+        if (!res.success) {
+          setSaltFeedbackToast({
+            type: 'error',
+            message: `Gagal menyimpan Token Ujian ke Supabase: ${res.error || 'Koneksi bermasalah'}`,
+          });
+          return;
         }
       } else {
-        onUpdateExams(exams.filter(e => e.id !== exId));
-        onAddAuditLog('HAPUS_JADWAL_UJIAN', `Menghapus jadwal ujian: ${title}`);
+        onUpdateExams(exams.map(item => (item.id === ex.id ? updatedExam : item)));
       }
+      onAddAuditLog('PERBARUI_TOKEN_JADWAL', `Membuat Token Ujian baru "${newToken}" untuk jadwal "${ex.title}"`);
+      setSaltFeedbackToast({
+        type: 'success',
+        message: `Token Ujian untuk "${ex.title}" diperbarui menjadi ${newToken} dan tersimpan di Supabase.`,
+      });
+    } finally {
+      setBusyScheduleId(null);
+    }
+  };
+
+  const handleConfirmDeleteExam = async () => {
+    const targetExam = deleteConfirmExam;
+    if (!targetExam || busyScheduleId === targetExam.id) return;
+    setBusyScheduleId(targetExam.id);
+    setSaltFeedbackToast(null);
+    try {
+      if (onDeleteExamSchedule) {
+        const res = await onDeleteExamSchedule(targetExam.id, targetExam.title);
+        if (!res.success) {
+          setSaltFeedbackToast({
+            type: 'error',
+            message: `Gagal menghapus jadwal ujian di Supabase: ${res.error || 'Koneksi bermasalah'}`,
+          });
+          return;
+        }
+        onAddAuditLog('HAPUS_JADWAL_UJIAN', `Menghapus jadwal ujian dari Supabase: ${targetExam.title}`);
+      } else {
+        onUpdateExams(exams.filter(e => e.id !== targetExam.id));
+        onAddAuditLog('HAPUS_JADWAL_UJIAN', `Menghapus jadwal ujian: ${targetExam.title}`);
+      }
+      setDeleteConfirmExam(null);
+      setSaltFeedbackToast({
+        type: 'success',
+        message: `Jadwal "${targetExam.title}" berhasil dihapus permanen dari database.`,
+      });
     } finally {
       setBusyScheduleId(null);
     }
@@ -2741,12 +2793,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   Jadwal Ujian Semua Mata Pelajaran
                 </h3>
                 <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border text-emerald-700 bg-emerald-50 border-emerald-200">
-                  <Radio className="w-3 h-3 animate-pulse" />
-                  {isSupabaseConfigured ? 'Supabase Realtime Sync' : 'Mode Lokal'}
+                  <Radio className="w-3 h-3" />
+                  {isSupabaseConfigured ? `${exams.length} Jadwal · Supabase DB` : `${exams.length} Jadwal · Mode Lokal`}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Perubahan tanggal, jam, atau status aktif langsung tersimpan ke Supabase dan memperbarui perangkat HP siswa secara otomatis.
+                Sumber data tunggal dari tabel <code className="font-mono text-slate-700">cbt_exam_schedules</code> Supabase. Bagikan 6 karakter Token Ujian aktif kepada siswa sesuai kelasnya.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -2834,6 +2886,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                 const isExamActive = ex.isActive !== false && ex.status !== 'draft' && ex.status !== 'finished';
                 const isBusy = busyScheduleId === ex.id;
                 const activeSalt = resolveExamShuffleSalt(ex);
+                const scheduleToken = normalizeScheduleToken(ex.token);
 
                 return (
                   <div key={ex.id} className={`p-4 border rounded-xl space-y-3 transition-colors ${isExamActive ? 'border-slate-200 bg-slate-50/40' : 'border-slate-200 bg-slate-100/70 opacity-85'}`}>
@@ -2876,11 +2929,73 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void handleDeleteExam(ex.id, ex.title)}
+                          onClick={() => setDeleteConfirmExam(ex)}
                           className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                          title="Hapus Jadwal"
+                          title="Hapus Jadwal Permanen"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Prominent 6-character Exam Access Token Bar */}
+                    <div className={`px-3 py-2 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
+                      scheduleToken
+                        ? isExamActive
+                          ? 'bg-blue-50/90 border-blue-200'
+                          : 'bg-slate-100 border-slate-200'
+                        : 'bg-amber-50 border-amber-200'
+                    }`}>
+                      <div className="flex items-center gap-2">
+                        <Key className={`w-3.5 h-3.5 shrink-0 ${scheduleToken ? 'text-blue-600' : 'text-amber-600'}`} />
+                        <span className="text-[11px] font-semibold text-slate-600">Token Ujian:</span>
+                        {scheduleToken ? (
+                          <span className="font-mono text-sm font-black tracking-[0.2em] text-blue-900 bg-white px-2 py-0.5 rounded border border-blue-200 shadow-2xs">
+                            {scheduleToken}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-semibold text-amber-800">
+                            Belum diatur (wajib dibuat agar siswa bisa login)
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {scheduleToken && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                void navigator.clipboard.writeText(scheduleToken).then(() => {
+                                  setCopiedScheduleTokenId(ex.id);
+                                  setTimeout(() => setCopiedScheduleTokenId(null), 2000);
+                                });
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 rounded transition-colors cursor-pointer"
+                            title="Salin Token Ujian 6 karakter"
+                          >
+                            {copiedScheduleTokenId === ex.id ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" />
+                                <span>Tersalin</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Salin</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleGenerateScheduleToken(ex)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded transition-colors cursor-pointer disabled:opacity-50"
+                          title={scheduleToken ? 'Buat token 6 karakter baru' : 'Buat Token 6 Digit'}
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>{scheduleToken ? 'Ganti Token' : 'Buat Token'}</span>
                         </button>
                       </div>
                     </div>
@@ -4074,6 +4189,67 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     {busyScheduleId === shuffleConfirmExam.id
                       ? 'Menyimpan ke Supabase...'
                       : 'Ya, Perbarui Pola Soal'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Hapus Jadwal Ujian Permanen */}
+      {deleteConfirmExam && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="bg-rose-700 px-5 py-3.5 text-white flex items-center gap-2.5">
+              <Trash2 className="w-5 h-5 shrink-0" />
+              <div>
+                <h3 className="text-sm font-bold">Hapus Jadwal Ujian Permanen?</h3>
+                <p className="text-[11px] text-rose-100">
+                  Jadwal akan dihapus dari database Supabase dan cache perangkat
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                Hapus jadwal <strong className="text-slate-900">{deleteConfirmExam.title}</strong> secara permanen? Jadwal ini tidak akan muncul kembali setelah halaman di-refresh.
+              </p>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Mata Pelajaran</span>
+                  <span className="font-semibold text-slate-800">{deleteConfirmExam.subjectName}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Kelas Target</span>
+                  <span className="font-semibold text-slate-800">{deleteConfirmExam.targetClassNames.join(', ')}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Token Ujian</span>
+                  <span className="font-mono font-bold text-blue-700">
+                    {normalizeScheduleToken(deleteConfirmExam.token) || 'Belum diatur'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={busyScheduleId === deleteConfirmExam.id}
+                  onClick={() => setDeleteConfirmExam(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={busyScheduleId === deleteConfirmExam.id}
+                  onClick={() => void handleConfirmDeleteExam()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-60"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>
+                    {busyScheduleId === deleteConfirmExam.id
+                      ? 'Menghapus...'
+                      : 'Ya, Hapus Permanen'}
                   </span>
                 </button>
               </div>

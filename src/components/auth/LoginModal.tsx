@@ -11,8 +11,15 @@ import {
   BookOpen,
   ShieldCheck
 } from 'lucide-react';
-import { UserRole, UserAccount, Student, SchoolSetting, StudentExamSession } from '../../types/cbt';
-import { verifyDynamicToken } from '../../utils/tokenGenerator';
+import {
+  UserRole,
+  UserAccount,
+  Student,
+  SchoolSetting,
+  StudentExamSession,
+  ExamSchedule
+} from '../../types/cbt';
+import { validateStudentLoginTokenGate } from '../../utils/tokenGenerator';
 import { getStudentSessionDeviceId } from '../../utils/sessionDevice';
 import { authenticateOperatorWithSupabase } from '../../services/supabaseExamService';
 import { INITIAL_OPERATOR } from '../../data/seedData';
@@ -22,11 +29,14 @@ interface LoginModalProps {
   onLoginSuccess: (
     role: UserRole,
     account: UserAccount | null,
-    student: Student | null
+    student: Student | null,
+    matchedExamId?: string
   ) => void;
   students: Student[];
   teachers: UserAccount[];
   operator: UserAccount;
+  exams: ExamSchedule[];
+  onRefreshSchedules?: () => Promise<ExamSchedule[] | null>;
   activeSessions: Record<string, boolean>; // studentId -> hasActiveSession (legacy fallback)
   sessions?: StudentExamSession[]; // Full sessions for NIS/deviceSessionId validation
   schoolSetting?: SchoolSetting;
@@ -38,6 +48,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   students,
   teachers,
   operator,
+  exams,
+  onRefreshSchedules,
   activeSessions,
   sessions = [],
   schoolSetting,
@@ -131,23 +143,61 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
     if (role === 'siswa') {
       const cleanNis = nis.trim();
-      const foundStudent = students.find(s => s.nis.trim() === cleanNis);
-      if (!foundStudent) {
-        handleFailedAttempt('NIS tidak terdaftar dalam database peserta ujian.');
+      const cleanToken = uniqueCode.trim().toUpperCase();
+
+      // Strict Token Gate Step 1: Reject immediately if either NIS or Exam Token is blank
+      if (!cleanNis || !cleanToken) {
+        setErrorMessage('NIS dan Kode Unik/Token Ujian wajib diisi!');
         return;
       }
 
-      // Verify dynamic 6-digit token issued by Proctor / Operator
-      const tokenResult = verifyDynamicToken(uniqueCode);
-      if (!tokenResult.isValid) {
-        handleFailedAttempt(tokenResult.message);
+      let candidateExams = exams;
+      let gateResult = validateStudentLoginTokenGate({
+        nis: cleanNis,
+        token: cleanToken,
+        students,
+        exams: candidateExams,
+      });
+
+      // If token wasn't found in local cache yet (e.g., Operator just created/activated a schedule),
+      // perform 1 fresh fetch from Supabase `cbt_exam_schedules` before rejecting!
+      if (
+        !gateResult.ok &&
+        (gateResult.reason === 'token_mismatch' || gateResult.reason === 'schedule_inactive') &&
+        onRefreshSchedules
+      ) {
+        setIsSubmitting(true);
+        try {
+          const freshSchedules = await onRefreshSchedules();
+          if (Array.isArray(freshSchedules)) {
+            candidateExams = freshSchedules;
+            gateResult = validateStudentLoginTokenGate({
+              nis: cleanNis,
+              token: cleanToken,
+              students,
+              exams: candidateExams,
+            });
+          }
+        } finally {
+          setIsSubmitting(false);
+        }
+      }
+
+      if (!gateResult.ok || !gateResult.student || !gateResult.matchedExam) {
+        handleFailedAttempt(
+          gateResult.error || 'NIS dan Kode Unik/Token Ujian tidak valid.'
+        );
         return;
       }
+
+      const foundStudent = gateResult.student;
+      const matchedExam = gateResult.matchedExam;
 
       // Concurrent multi-user & anti-false-lock session check bound to student's NIS & deviceSessionId:
       const localDeviceSessionId = getStudentSessionDeviceId(foundStudent.nis);
       const studentActiveOnOtherDevice = sessions.some(s =>
         s.studentId === foundStudent.id &&
+        s.examId === matchedExam.id &&
         s.isOnline === true &&
         s.status === 'in_progress' &&
         !s.isLocked &&
@@ -163,17 +213,21 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       setFailedAttempts(0);
-      onLoginSuccess('siswa', null, foundStudent);
+      onLoginSuccess('siswa', null, foundStudent, matchedExam.id);
     } else if (role === 'guru') {
       const cleanNip = usernameOrNip.trim();
       const cleanPassword = password.trim();
+      if (!cleanNip || !cleanPassword) {
+        setErrorMessage('NIP dan kata sandi guru wajib diisi!');
+        return;
+      }
       const foundTeacher = teachers.find(t => t.usernameOrNip.trim() === cleanNip);
       if (!foundTeacher) {
         handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
       const expectedTeacherPassword = (foundTeacher.password || 'guru123').trim();
-      if (!cleanPassword || cleanPassword !== expectedTeacherPassword) {
+      if (cleanPassword !== expectedTeacherPassword) {
         handleFailedAttempt('NIP atau kata sandi guru tidak valid.');
         return;
       }
@@ -181,11 +235,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setFailedAttempts(0);
       onLoginSuccess('guru', foundTeacher, null);
     } else if (role === 'operator') {
+      const cleanUsername = usernameOrNip.trim();
+      const cleanPassword = password.trim();
+      if (!cleanUsername || !cleanPassword) {
+        setErrorMessage('Username dan kata sandi operator wajib diisi!');
+        return;
+      }
       setIsSubmitting(true);
       try {
         const authResult = await authenticateOperatorWithSupabase(
-          usernameOrNip.trim(),
-          password.trim(),
+          cleanUsername,
+          cleanPassword,
           operator
         );
         if (!authResult.success || !authResult.account) {
@@ -308,12 +368,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           </div>
         )}
 
-        <form onSubmit={handleLoginSubmit} className="space-y-4" autoComplete="off">
+        <form onSubmit={handleLoginSubmit} noValidate className="space-y-4" autoComplete="off">
           {role === 'siswa' && (
             <>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Nomor Induk Siswa (NIS)
+                  Nomor Induk Siswa (NIS / NISN) <span className="text-rose-600">*</span>
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -332,7 +392,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Token Ujian (6 Digit)
+                  Kode Unik / Token Ujian (6 Karakter) <span className="text-rose-600">*</span>
                 </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -343,12 +403,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="one-time-code"
                     value={uniqueCode}
                     onChange={e => setUniqueCode(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())}
-                    placeholder="Masukkan token dari pengawas"
+                    placeholder="Contoh: 7B9X2M"
                     className="w-full pl-9 pr-3 py-2 text-sm font-mono tracking-widest uppercase border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                   />
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Token diperbarui berkala setiap 5 menit. Mintalah kode token aktif kepada pengawas ruang ujian.
+                  Wajib diisi sesuai 6 karakter Token Jadwal Ujian aktif untuk kelas Anda yang dibagikan Pengawas/Operator.
                 </p>
               </div>
             </>

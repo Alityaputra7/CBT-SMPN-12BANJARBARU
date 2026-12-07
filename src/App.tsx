@@ -74,8 +74,8 @@ import {
   buildDeterministicSessionId,
   fetchExamSchedulesFromSupabase,
   upsertExamScheduleToSupabase,
-  upsertMultipleExamSchedulesToSupabase,
   deleteExamScheduleFromSupabase,
+  deduplicateExamSchedules,
   fetchQuestionsFromSupabase,
   upsertMultipleQuestionsToSupabase,
   deleteQuestionsFromSupabase,
@@ -92,6 +92,7 @@ import {
 import { isExamMatchingStudentClass, isQuestionMatchingClass } from './utils/classGroups';
 import { getStudentSessionDeviceId, detectClientDeviceInfo } from './utils/sessionDevice';
 import { validateExamSchedule } from './utils/scheduleValidator';
+import { generateScheduleToken, normalizeScheduleToken } from './utils/tokenGenerator';
 import { enterFullscreen, exitFullscreenSafely } from './utils/fullscreen';
 import { hashOperatorPassword, verifyLocalOperatorCredentials } from './utils/passwordHash';
 import { Navbar } from './components/layout/Navbar';
@@ -218,35 +219,21 @@ export default function App() {
     const reconciled = buildReconciledFullQuestionBank(loaded, loadedExams);
     if (reconciled.migrated) {
       saveToStorage(STORAGE_KEYS.QUESTIONS, reconciled.questionBank);
-      saveToStorage(STORAGE_KEYS.EXAMS, reconciled.exams);
+      if (!isSupabaseConfigured) {
+        saveToStorage(STORAGE_KEYS.EXAMS, deduplicateExamSchedules(reconciled.exams));
+      }
     }
     return reconciled.questionBank;
   });
   const [exams, setExams] = useState<ExamSchedule[]>(() => {
     const loaded = loadFromStorage<ExamSchedule[] | null>(STORAGE_KEYS.EXAMS, null);
-    const loadedBank = loadFromStorage<QuestionBank | null>(STORAGE_KEYS.QUESTIONS, null);
+    if (isSupabaseConfigured) {
+      // Single Source of Truth is Supabase `cbt_exam_schedules`.
+      // Never auto-merge INITIAL_EXAMS or seed schedule injectors into state/database!
+      return Array.isArray(loaded) ? deduplicateExamSchedules(loaded) : [];
+    }
     if (loaded !== null && Array.isArray(loaded)) {
-      const mathReconciled = reconcileOfficialMathQuestions(loadedBank, loaded);
-      const grade7Reconciled = reconcileOfficialGrade7Banks(
-        mathReconciled.questionBank,
-        mathReconciled.exams
-      );
-      const grade8Reconciled = reconcileOfficialGrade8Banks(
-        grade7Reconciled.questionBank,
-        grade7Reconciled.exams
-      );
-      const grade9Reconciled = reconcileOfficialGrade9Banks(
-        grade8Reconciled.questionBank,
-        grade8Reconciled.exams
-      );
-      const paiBtqPjokIpa9Reconciled = reconcileOfficialPaiBtqPjokIpa9Banks(
-        grade9Reconciled.questionBank,
-        grade9Reconciled.exams
-      );
-      return reconcileOfficialInfPrakaryaBanks(
-        paiBtqPjokIpa9Reconciled.questionBank,
-        paiBtqPjokIpa9Reconciled.exams
-      ).exams;
+      return deduplicateExamSchedules(loaded);
     }
     return INITIAL_EXAMS;
   });
@@ -514,17 +501,18 @@ export default function App() {
     examsRef.current = exams;
   }, [exams]);
 
-  // Apply authoritative schedules fetched from Supabase (overriding stale localStorage)
+  // Apply authoritative schedules fetched from Supabase (strictly deduplicated & overriding stale localStorage)
   const applyRemoteSchedules = (remoteSchedules: ExamSchedule[], preferredStudent?: Student | null) => {
-    examsRef.current = remoteSchedules;
-    setExams(remoteSchedules);
-    saveToStorage(STORAGE_KEYS.EXAMS, remoteSchedules);
+    const cleanSchedules = deduplicateExamSchedules(remoteSchedules);
+    examsRef.current = cleanSchedules;
+    setExams(cleanSchedules);
+    saveToStorage(STORAGE_KEYS.EXAMS, cleanSchedules);
 
     const activeStudent = preferredStudent ?? currentStudentRef.current;
     setSelectedExamId(prevId => {
-      if (remoteSchedules.length === 0) return '';
+      if (cleanSchedules.length === 0) return '';
       if (activeStudent) {
-        const eligible = remoteSchedules.filter(ex =>
+        const eligible = cleanSchedules.filter(ex =>
           isExamMatchingStudentClass(ex, activeStudent.classId, activeStudent.className)
         );
         const existingEligible = eligible.find(e => e.id === prevId);
@@ -542,20 +530,20 @@ export default function App() {
           if (existingEligible && !isExistingDone && validateExamSchedule(existingEligible).canStart) {
             return existingEligible.id;
           }
-          const best = pickBestExamForStudent(activeStudent, remoteSchedules, sessionsRef.current);
+          const best = pickBestExamForStudent(activeStudent, cleanSchedules, sessionsRef.current);
           if (best) return best.id;
         } else {
           if (existingEligible) return existingEligible.id;
-          const best = pickBestExamForStudent(activeStudent, remoteSchedules, sessionsRef.current);
+          const best = pickBestExamForStudent(activeStudent, cleanSchedules, sessionsRef.current);
           if (best) return best.id;
         }
       }
-      if (remoteSchedules.some(e => e.id === prevId)) return prevId;
-      return remoteSchedules[0]?.id || '';
+      if (cleanSchedules.some(e => e.id === prevId)) return prevId;
+      return cleanSchedules[0]?.id || '';
     });
   };
 
-  // Explicit refresh of Exam Schedules (uses localStorage cache by default unless `forceRefresh: true`)
+  // Explicit refresh of Exam Schedules (Supabase is Single Source of Truth — even if empty [])
   const handleRefreshSchedulesFromSupabase = async (options?: {
     silent?: boolean;
     forStudent?: Student | null;
@@ -573,30 +561,21 @@ export default function App() {
       return null;
     }
 
-    if (res.schedules) {
-      if (res.schedules.length > 0) {
-        hasRemoteSchedulesRef.current = true;
-        applyRemoteSchedules(res.schedules, options?.forStudent);
-        if (!options?.silent) {
-          setSupabaseSyncError(null);
-        }
-        setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
-        return res.schedules;
+    if (Array.isArray(res.schedules)) {
+      const clean = deduplicateExamSchedules(res.schedules);
+      hasRemoteSchedulesRef.current = true;
+      applyRemoteSchedules(clean, options?.forStudent);
+      if (!options?.silent) {
+        setSupabaseSyncError(null);
       }
-      if (hasRemoteSchedulesRef.current) {
-        applyRemoteSchedules([], options?.forStudent);
-        if (!options?.silent) {
-          setSupabaseSyncError(null);
-        }
-        setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
-        return [];
-      }
+      setLastSyncTime(new Date().toLocaleTimeString('id-ID'));
+      return clean;
     }
 
     return res.schedules;
   };
 
-  // Explicit / 30s Operator refresh from Supabase:
+  // Explicit / 45s Operator refresh from Supabase:
   // Uses lightweight column projection (excludes heavy `answers_json`) by default to protect Supabase Egress quota.
   const handleRefreshFromSupabase = async (options?: {
     includeAnswers?: boolean;
@@ -618,13 +597,9 @@ export default function App() {
       isSupabaseConfigured ? Promise.resolve(null) : fetchServerData(),
     ]);
 
-    if (isSupabaseConfigured && supSchedulesRes.schedules) {
-      if (supSchedulesRes.schedules.length > 0) {
-        hasRemoteSchedulesRef.current = true;
-        applyRemoteSchedules(supSchedulesRes.schedules);
-      } else if (hasRemoteSchedulesRef.current) {
-        applyRemoteSchedules([]);
-      }
+    if (isSupabaseConfigured && !supSchedulesRes.error && Array.isArray(supSchedulesRes.schedules)) {
+      hasRemoteSchedulesRef.current = true;
+      applyRemoteSchedules(supSchedulesRes.schedules);
     }
 
     const currentStudents = studentsRef.current;
@@ -689,7 +664,7 @@ export default function App() {
         ? fetchViolationLogsWithStatusFromSupabase()
         : Promise.resolve({ logs: null, error: undefined as string | undefined }),
       isSupabaseConfigured
-        ? fetchExamSchedulesFromSupabase({ forceRefresh: false })
+        ? fetchExamSchedulesFromSupabase({ forceRefresh: !studentHasLocalActiveExam })
         : Promise.resolve({ schedules: null, error: undefined as string | undefined }),
       isSupabaseConfigured
         ? fetchQuestionsFromSupabase({
@@ -703,14 +678,19 @@ export default function App() {
       let baseSessions = sessionsRef.current;
       let nextQuestionBank = questionBankRef.current;
 
-      const hasSupabaseSchedules = Boolean(
-        isSupabaseConfigured && supSchedulesRes.schedules && supSchedulesRes.schedules.length > 0
+      // Supabase `cbt_exam_schedules` is the authoritative Single Source of Truth (even if 0 rows `[]`).
+      // Overwrite localStorage cleanly so stale schedules from previous DBs/seeds never leak back in!
+      const hasSupabaseSchedulesResponse = Boolean(
+        isSupabaseConfigured && !supSchedulesRes.error && Array.isArray(supSchedulesRes.schedules)
       );
 
-      if (hasSupabaseSchedules && supSchedulesRes.schedules) {
+      if (hasSupabaseSchedulesResponse && supSchedulesRes.schedules) {
+        const cleanRemoteSchedules = deduplicateExamSchedules(supSchedulesRes.schedules);
         hasRemoteSchedulesRef.current = true;
-        applyRemoteSchedules(supSchedulesRes.schedules);
-        defaultExam = supSchedulesRes.schedules[0];
+        applyRemoteSchedules(cleanRemoteSchedules);
+        if (cleanRemoteSchedules.length > 0) {
+          defaultExam = cleanRemoteSchedules[0];
+        }
       }
 
       if (serverRes && serverRes.success && serverRes.data) {
@@ -758,11 +738,14 @@ export default function App() {
         const serverWeightsReconciled = reconcileWeightedQuestionBank(
           serverInfPrakaryaReconciled.questionBank
         );
-        // Never let local server fallback overwrite schedules fetched from Supabase
-        if (!hasSupabaseSchedules && Array.isArray(d.exams) && d.exams.length > 0) {
-          setExams(serverInfPrakaryaReconciled.exams);
-          examsRef.current = serverInfPrakaryaReconciled.exams;
-          defaultExam = serverInfPrakaryaReconciled.exams[0];
+        // Never let local Express server fallback overwrite schedules when Supabase is configured
+        if (!isSupabaseConfigured && Array.isArray(d.exams) && d.exams.length > 0) {
+          const cleanServerExams = deduplicateExamSchedules(serverInfPrakaryaReconciled.exams);
+          setExams(cleanServerExams);
+          examsRef.current = cleanServerExams;
+          if (cleanServerExams.length > 0) {
+            defaultExam = cleanServerExams[0];
+          }
         }
         if (!isSupabaseConfigured && Array.isArray(d.sessions)) {
           baseSessions = d.sessions;
@@ -806,7 +789,7 @@ export default function App() {
         setSupabaseSyncError(`Gagal memuat data Supabase: ${supSessionsRes.error}`);
       } else if (isSupabaseConfigured && supSchedulesRes.error) {
         setSupabaseSyncError(`Gagal memuat jadwal ujian Supabase: ${supSchedulesRes.error}`);
-      } else if (supSessionsRes.sessions || hasSupabaseSchedules) {
+      } else if (supSessionsRes.sessions || hasSupabaseSchedulesResponse) {
         setSupabaseSyncError(null);
       }
 
@@ -1372,24 +1355,27 @@ export default function App() {
     triggerSyncNotification(`Data mata pelajaran diperbarui (${newSubjects.length} mapel terdaftar)`);
   };
 
-  // Synchronized exams updater
+  // Synchronized exams updater (strictly deduplicated by id)
   const handleUpdateExams = (newExams: ExamSchedule[], options?: { silentToast?: boolean }) => {
-    examsRef.current = newExams;
-    setExams(newExams);
-    saveToStorage(STORAGE_KEYS.EXAMS, newExams);
-    syncServerUpdates({ exams: newExams });
+    const cleanExams = deduplicateExamSchedules(newExams);
+    examsRef.current = cleanExams;
+    setExams(cleanExams);
+    saveToStorage(STORAGE_KEYS.EXAMS, cleanExams);
+    if (!isSupabaseConfigured) {
+      syncServerUpdates({ exams: cleanExams });
+    }
 
     // If active selected exam was deleted, fallback to first available
-    if (!newExams.some(e => e.id === selectedExamId)) {
-      setSelectedExamId(newExams[0]?.id || '');
+    if (!cleanExams.some(e => e.id === selectedExamId)) {
+      setSelectedExamId(cleanExams[0]?.id || '');
     }
 
     // Auto-sync sessions for any new exam
-    if (newExams.length > 0) {
+    if (cleanExams.length > 0) {
       setSessions(prev => {
         let updated = [...prev];
         let hasNew = false;
-        newExams.forEach(ex => {
+        cleanExams.forEach(ex => {
           students.forEach(std => {
             const matchesClass = ex.targetClassIds.includes(std.classId) || ex.targetClassIds.length === 0;
             if (matchesClass) {
@@ -1432,24 +1418,24 @@ export default function App() {
     }
 
     if (!options?.silentToast) {
-      triggerSyncNotification(`Jadwal ujian diperbarui (${newExams.length} jadwal aktif)`);
+      triggerSyncNotification(`Jadwal ujian diperbarui (${cleanExams.length} jadwal aktif)`);
     }
   };
 
   // Persist add / edit / toggle-active exam schedule directly to Supabase (cbt_exam_schedules)
+  // STRICT SINGLE-ROW UPSERT: never batch-pushes stale local/seed schedules into Supabase!
   const handleSaveExamSchedule = async (
     savedExam: ExamSchedule
   ): Promise<{ success: boolean; error?: string }> => {
-    const currentList = examsRef.current;
-    const exists = currentList.some(e => e.id === savedExam.id);
-    const updatedExams = exists
-      ? currentList.map(e => (e.id === savedExam.id ? savedExam : e))
-      : [savedExam, ...currentList];
+    const normalizedExam: ExamSchedule = {
+      ...savedExam,
+      token: normalizeScheduleToken(savedExam.token) || generateScheduleToken(),
+      tokenRequired: true,
+      updatedAt: savedExam.updatedAt || new Date().toISOString(),
+    };
 
     if (isSupabaseConfigured) {
-      const writeRes = !hasRemoteSchedulesRef.current
-        ? await upsertMultipleExamSchedulesToSupabase(updatedExams)
-        : await upsertExamScheduleToSupabase(savedExam);
+      const writeRes = await upsertExamScheduleToSupabase(normalizedExam);
 
       if (!writeRes.success && !writeRes.skipped) {
         const errMsg = writeRes.error || 'Gagal menyimpan jadwal ujian ke Supabase.';
@@ -1460,16 +1446,24 @@ export default function App() {
       clearSupabaseErrorNotification();
     }
 
+    const currentList = deduplicateExamSchedules(examsRef.current);
+    const exists = currentList.some(e => e.id === normalizedExam.id);
+    const updatedExams = deduplicateExamSchedules(
+      exists
+        ? currentList.map(e => (e.id === normalizedExam.id ? normalizedExam : e))
+        : [normalizedExam, ...currentList]
+    );
+
     handleUpdateExams(updatedExams, { silentToast: true });
     triggerSyncNotification(
       isSupabaseConfigured
-        ? `Jadwal "${savedExam.title}" tersimpan permanen di Supabase & tersinkron ke perangkat siswa.`
-        : `Jadwal "${savedExam.title}" berhasil diperbarui.`
+        ? `Jadwal "${normalizedExam.title}" (Token: ${normalizedExam.token}) tersimpan permanen di Supabase.`
+        : `Jadwal "${normalizedExam.title}" (Token: ${normalizedExam.token}) berhasil diperbarui.`
     );
     return { success: true };
   };
 
-  // Delete exam schedule directly from Supabase (cbt_exam_schedules)
+  // Delete exam schedule directly from Supabase (cbt_exam_schedules) and clear from localStorage cache
   const handleDeleteExamSchedule = async (
     examId: string,
     title: string
@@ -1485,11 +1479,13 @@ export default function App() {
       clearSupabaseErrorNotification();
     }
 
-    const updatedExams = examsRef.current.filter(e => e.id !== examId);
+    const updatedExams = deduplicateExamSchedules(
+      examsRef.current.filter(e => e.id !== examId)
+    );
     handleUpdateExams(updatedExams, { silentToast: true });
     triggerSyncNotification(
       isSupabaseConfigured
-        ? `Jadwal "${title}" berhasil dihapus dari Supabase.`
+        ? `Jadwal "${title}" berhasil dihapus permanen dari Supabase.`
         : `Jadwal "${title}" berhasil dihapus.`
     );
     return { success: true };
@@ -1579,12 +1575,13 @@ export default function App() {
           totalQuestions: matchingQuestionsCount > 0 ? matchingQuestionsCount : (newBank.questions.length > 0 ? matchingQuestionsCount : 0)
         };
       });
-      saveToStorage(STORAGE_KEYS.EXAMS, updated);
-      syncServerUpdates({ questionBank: newBank, exams: updated }).then(syncMetaFromClientPush);
-      if (isSupabaseConfigured && hasRemoteSchedulesRef.current) {
-        void upsertMultipleExamSchedulesToSupabase(updated);
+      const cleanUpdated = deduplicateExamSchedules(updated);
+      examsRef.current = cleanUpdated;
+      saveToStorage(STORAGE_KEYS.EXAMS, cleanUpdated);
+      if (!isSupabaseConfigured) {
+        syncServerUpdates({ questionBank: newBank, exams: cleanUpdated }).then(syncMetaFromClientPush);
       }
-      return updated;
+      return cleanUpdated;
     });
 
     triggerSyncNotification(`Bank soal diperbarui (${newBank.questions.length} butir soal aktif). Data otomatis tersinkronisasi ke Cloud & ponsel!`);
@@ -1837,9 +1834,10 @@ export default function App() {
   };
 
   const handleLoginSuccess = (
-    role: UserRole, 
-    account: UserAccount | null, 
-    student: Student | null
+    role: UserRole,
+    account: UserAccount | null,
+    student: Student | null,
+    matchedExamId?: string
   ) => {
     setCurrentRole(role);
     setCurrentUser(account);
@@ -1900,8 +1898,12 @@ export default function App() {
       questionBankRef.current = safeForStudent;
       setQuestionBank(safeForStudent);
       saveToStorage(STORAGE_KEYS.QUESTIONS_STUDENT, safeForStudent);
-      // Pick the best uncompleted/active exam for this student's class (never trapping on an already completed exam)
+      // Prioritize the exact active schedule whose 6-char Token was verified at login
+      const tokenMatchedExam = matchedExamId
+        ? examsRef.current.find(e => e.id === matchedExamId)
+        : undefined;
       const targetExam =
+        tokenMatchedExam ||
         pickBestExamForStudent(student, examsRef.current, sessionsRef.current) ||
         examsRef.current[0] ||
         INITIAL_EXAMS[0];
@@ -2062,9 +2064,14 @@ export default function App() {
             saveToStorage(STORAGE_KEYS.SESSIONS, latestSessions);
           }
 
-          // Re-evaluate best exam now that we know which exams are active/resumed/completed in Supabase
+          // Keep the exact schedule unlocked by the student's verified login token if still active
+          const pinnedTokenExam = matchedExamId
+            ? effectiveSchedules.find(e => e.id === matchedExamId)
+            : undefined;
           const bestExam =
-            pickBestExamForStudent(student, effectiveSchedules, latestSessions) || targetExam;
+            pinnedTokenExam ||
+            pickBestExamForStudent(student, effectiveSchedules, latestSessions) ||
+            targetExam;
           const bestExamId = bestExam?.id || targetExamId;
           setSelectedExamId(bestExamId);
           selectedExamIdRef.current = bestExamId;
@@ -2832,6 +2839,10 @@ export default function App() {
             students={students}
             teachers={teachers}
             operator={operator}
+            exams={exams}
+            onRefreshSchedules={() =>
+              handleRefreshSchedulesFromSupabase({ forceRefresh: true, silent: true })
+            }
             activeSessions={activeSessionsMap}
             sessions={sessions}
             schoolSetting={schoolSetting}

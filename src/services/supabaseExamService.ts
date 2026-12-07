@@ -21,6 +21,10 @@ import {
   resolveExamShuffleSalt,
 } from '../utils/examShuffle';
 import {
+  generateScheduleToken,
+  normalizeScheduleToken,
+} from '../utils/tokenGenerator';
+import {
   OFFICIAL_OPERATOR_EMAIL,
   OFFICIAL_OPERATOR_FULL_NAME,
   OFFICIAL_OPERATOR_ID,
@@ -3469,6 +3473,64 @@ function normalizeExamStatus(rawStatus?: string | null, isActive?: boolean | nul
   return 'ongoing';
 }
 
+/**
+ * Deduplicates exam schedules strictly by `id` (keeping the newest `updatedAt`)
+ * and removes exact-duplicate rows sharing identical `(subjectId + classIds + date + startTime + endTime + title)`.
+ */
+export function deduplicateExamSchedules(schedules: ExamSchedule[]): ExamSchedule[] {
+  if (!Array.isArray(schedules) || schedules.length === 0) return [];
+
+  const toUpdatedMs = (ex: ExamSchedule): number => {
+    const ms = ex.updatedAt ? Date.parse(ex.updatedAt) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  };
+
+  const isBetterCandidate = (incoming: ExamSchedule, existing: ExamSchedule): boolean => {
+    const incomingToken = normalizeScheduleToken(incoming.token);
+    const existingToken = normalizeScheduleToken(existing.token);
+    if (incomingToken && !existingToken) return true;
+    if (!incomingToken && existingToken) return false;
+    return toUpdatedMs(incoming) > toUpdatedMs(existing);
+  };
+
+  // Pass 1: strict deduplication by `id`
+  const byId = new Map<string, ExamSchedule>();
+  for (const item of schedules) {
+    if (!item || !item.id) continue;
+    const cleanId = String(item.id).trim();
+    if (!cleanId) continue;
+    const existing = byId.get(cleanId);
+    if (!existing || isBetterCandidate(item, existing)) {
+      byId.set(cleanId, { ...item, id: cleanId });
+    }
+  }
+
+  // Pass 2: deduplicate exact duplicate schedule definitions created by legacy merges
+  const bySignature = new Map<string, ExamSchedule>();
+  for (const item of byId.values()) {
+    const classSig = [...(item.targetClassIds || [])]
+      .map(c => String(c || '').trim().toLowerCase())
+      .filter(Boolean)
+      .sort()
+      .join(',');
+    const sig = [
+      String(item.subjectId || '').trim().toLowerCase(),
+      String(item.title || '').trim().toLowerCase(),
+      classSig,
+      normalizeDateYmd(item.date),
+      normalizeTimeHm(item.startTime, '07:30'),
+      normalizeTimeHm(item.endTime, '09:30'),
+    ].join('|');
+
+    const existing = bySignature.get(sig);
+    if (!existing || isBetterCandidate(item, existing)) {
+      bySignature.set(sig, item);
+    }
+  }
+
+  return Array.from(bySignature.values());
+}
+
 export function mapExamScheduleToSupabaseRow(
   exam: ExamSchedule,
   options?: { omitShuffleSaltColumn?: boolean }
@@ -3489,9 +3551,8 @@ export function mapExamScheduleToSupabaseRow(
       : classIds.map(id => CLASS_ID_TO_NAME_MAP[id] || id);
 
   const cleanSalt = (exam.shuffleSalt || '').trim();
-  const tokenValue = cleanSalt
-    ? `SALT:${cleanSalt}`
-    : (exam.token || '');
+  // Always persist a clean 6-character uppercase alphanumeric exam token (never overwrite with SALT:...)
+  const cleanToken = normalizeScheduleToken(exam.token) || generateScheduleToken();
 
   const row: SupabaseExamScheduleRow = {
     id: (exam.id || `ex-${Date.now()}`).trim(),
@@ -3505,8 +3566,8 @@ export function mapExamScheduleToSupabaseRow(
     end_time: normalizeTimeHm(exam.endTime, '09:30'),
     duration_minutes: Math.max(5, Math.round(Number(exam.durationMinutes) || 90)),
     kkm: Math.max(0, Math.min(100, Math.round(Number(exam.kkm) || 75))),
-    token: tokenValue,
-    token_required: exam.tokenRequired !== false,
+    token: cleanToken,
+    token_required: true,
     is_active: isActive,
     status: exam.status || (isActive ? 'ongoing' : 'draft'),
     randomize_questions: exam.randomizeQuestions !== false,
@@ -3546,8 +3607,9 @@ export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): Exam
       : normalizedStatus !== 'draft' && normalizedStatus !== 'finished';
 
   const rawToken = (row.token || '').trim();
-  const tokenSalt = rawToken.startsWith('SALT:') ? rawToken.slice(5).trim() : '';
-  const resolvedShuffleSalt = (row.shuffle_salt || '').trim() || tokenSalt || undefined;
+  const legacyTokenSalt = rawToken.toUpperCase().startsWith('SALT:') ? rawToken.slice(5).trim() : '';
+  const cleanAccessToken = normalizeScheduleToken(rawToken) || undefined;
+  const resolvedShuffleSalt = (row.shuffle_salt || '').trim() || legacyTokenSalt || undefined;
 
   return {
     id: row.id,
@@ -3566,8 +3628,8 @@ export function mapSupabaseRowToExamSchedule(row: SupabaseExamScheduleRow): Exam
     questionBankId: row.question_bank_id || `qbank-${row.subject_id || 'mat'}`,
     totalQuestions: typeof row.total_questions === 'number' ? row.total_questions : undefined,
     status: normalizedStatus,
-    tokenRequired: row.token_required !== false,
-    token: rawToken || undefined,
+    tokenRequired: true,
+    token: cleanAccessToken,
     shuffleSalt: resolvedShuffleSalt,
     isActive: resolvedIsActive,
     updatedAt: row.updated_at || undefined,
@@ -3632,8 +3694,10 @@ export async function fetchExamSchedulesFromSupabase(options?: {
       return { schedules: null, error: exactMessage };
     }
 
-    const mapped = (data || []).map(row =>
-      mapSupabaseRowToExamSchedule(row as unknown as SupabaseExamScheduleRow)
+    const mapped = deduplicateExamSchedules(
+      (data || []).map(row =>
+        mapSupabaseRowToExamSchedule(row as unknown as SupabaseExamScheduleRow)
+      )
     );
     writeTimestampedCache(SCHEDULES_CACHE_STORAGE_KEY, mapped);
     return { schedules: mapped, fromCache: false };
@@ -3642,7 +3706,7 @@ export async function fetchExamSchedulesFromSupabase(options?: {
     console.warn('[Supabase] fetchExamSchedules network error:', exactMessage);
     const stale = readTimestampedCache<ExamSchedule[]>(SCHEDULES_CACHE_STORAGE_KEY, Number.MAX_SAFE_INTEGER);
     if (Array.isArray(stale)) {
-      return { schedules: stale, fromCache: true };
+      return { schedules: deduplicateExamSchedules(stale), fromCache: true };
     }
     return { schedules: null, error: exactMessage };
   }
@@ -3651,17 +3715,24 @@ export async function fetchExamSchedulesFromSupabase(options?: {
 export async function upsertExamScheduleToSupabase(
   exam: ExamSchedule
 ): Promise<ExamScheduleMutationResult> {
+  const normalizedExam: ExamSchedule = {
+    ...exam,
+    token: normalizeScheduleToken(exam.token) || generateScheduleToken(),
+    tokenRequired: true,
+    updatedAt: exam.updatedAt || new Date().toISOString(),
+  };
+
   if (!isSupabaseConfigured || !supabase) {
     return {
       success: false,
       skipped: true,
-      schedule: exam,
+      schedule: normalizedExam,
       error: supabaseConfigError || 'Supabase belum dikonfigurasi.',
     };
   }
   try {
     const client = supabase;
-    let row = mapExamScheduleToSupabaseRow(exam);
+    let row = mapExamScheduleToSupabaseRow(normalizedExam);
     let { error } = await withNetworkRetry(
       async () =>
         client
@@ -3672,7 +3743,7 @@ export async function upsertExamScheduleToSupabase(
 
     if (error && isMissingShuffleSaltColumnError(error)) {
       shuffleSaltColumnUnavailable = true;
-      row = mapExamScheduleToSupabaseRow(exam, { omitShuffleSaltColumn: true });
+      row = mapExamScheduleToSupabaseRow(normalizedExam, { omitShuffleSaltColumn: true });
       const retryRes = await withNetworkRetry(
         async () =>
           client
@@ -3686,25 +3757,25 @@ export async function upsertExamScheduleToSupabase(
     if (error) {
       const exactMessage = formatSupabaseError(error);
       console.error('[Supabase] upsertExamSchedule failed:', exactMessage);
-      return { success: false, schedule: exam, error: exactMessage };
+      return { success: false, schedule: normalizedExam, error: exactMessage };
     }
 
     invalidateExamSchedulesCache();
     return {
       success: true,
-      schedule: exam,
+      schedule: normalizedExam,
     };
   } catch (err) {
     const exactMessage = err instanceof Error ? err.message : String(err);
     console.error('[Supabase] upsertExamSchedule network error:', exactMessage);
-    return { success: false, schedule: exam, error: exactMessage };
+    return { success: false, schedule: normalizedExam, error: exactMessage };
   }
 }
 
 /**
  * Generates and persists a fresh shuffle salt for an ExamSchedule so every student's
  * question ordering and A-E option permutation immediately rotates away from previous patterns.
- * Automatically persists to `shuffle_salt` (and mirrors `SALT:...` in `token` for backward schema compatibility).
+ * Preserves the schedule's 6-character exam access token cleanly (never overwrites `token` with `SALT:...`).
  */
 export async function refreshExamShuffleSaltInSupabase(
   exam: ExamSchedule
@@ -3715,10 +3786,13 @@ export async function refreshExamShuffleSaltInSupabase(
     newSalt = generateExamShuffleSalt();
   }
 
+  const preservedToken = normalizeScheduleToken(exam.token) || generateScheduleToken();
+
   const updatedExam: ExamSchedule = {
     ...exam,
     shuffleSalt: newSalt,
-    token: `SALT:${newSalt}`,
+    token: preservedToken,
+    tokenRequired: true,
     randomizeQuestions: true,
     randomizeOptions: true,
     updatedAt: new Date().toISOString(),
@@ -3736,7 +3810,7 @@ export async function refreshExamShuffleSaltInSupabase(
   const res = await upsertExamScheduleToSupabase(updatedExam);
   return {
     ...res,
-    schedule: updatedExam,
+    schedule: res.schedule || updatedExam,
     newSalt,
   };
 }
