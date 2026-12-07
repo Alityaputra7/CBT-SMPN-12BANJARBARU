@@ -39,6 +39,7 @@ export interface PersistedStudentSession {
   has_started: boolean;
   current_question_index?: number;
   time_remaining_seconds?: number;
+  frozen_remaining_seconds?: number | null;
   violations_count?: number;
   floating_window_count?: number;
   is_locked?: boolean;
@@ -105,8 +106,18 @@ export function loadPersistedStudentSession(): PersistedStudentSession | null {
           typeof parsed.current_question_index === 'number' ? parsed.current_question_index : undefined,
         time_remaining_seconds:
           typeof parsed.time_remaining_seconds === 'number' ? parsed.time_remaining_seconds : undefined,
+        frozen_remaining_seconds:
+          typeof parsed.frozen_remaining_seconds === 'number' &&
+          Number.isFinite(parsed.frozen_remaining_seconds) &&
+          parsed.frozen_remaining_seconds >= 0
+            ? Math.round(parsed.frozen_remaining_seconds)
+            : null,
         violations_count:
           typeof parsed.violations_count === 'number' ? parsed.violations_count : undefined,
+        floating_window_count:
+          typeof parsed.floating_window_count === 'number' && Number.isFinite(parsed.floating_window_count)
+            ? Math.max(0, Math.round(parsed.floating_window_count))
+            : undefined,
         is_locked: typeof parsed.is_locked === 'boolean' ? parsed.is_locked : undefined,
         lock_count:
           typeof parsed.lock_count === 'number' && Number.isFinite(parsed.lock_count)
@@ -161,7 +172,9 @@ export function clearActiveExamFromPersistedStudentSession(): void {
       has_started: false,
       current_question_index: 0,
       time_remaining_seconds: undefined,
+      frozen_remaining_seconds: null,
       violations_count: 0,
+      floating_window_count: 0,
       is_locked: false,
       lock_count: 0,
       logout_count: 0,

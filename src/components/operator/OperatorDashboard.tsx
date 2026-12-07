@@ -483,26 +483,47 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     onAddAuditLog('RESET_LOGIN_SESI', `Mereset sesi login perangkat untuk siswa: ${studentName}`);
   };
 
+  const formatRemainingMMSS = (seconds?: number | null): string => {
+    const safeSec = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0;
+    const mins = Math.floor(safeSec / 60);
+    const secs = safeSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
   const handleUnlockSession = async (sessionId: string, studentName: string) => {
     const targetSession = sessions.find(s => s.id === sessionId);
     if (!targetSession) return;
+    const matchingExam = exams.find(e => e.id === targetSession.examId);
 
     setIsUnlockingId(sessionId);
     try {
-      const result = await unlockStudentSessionInSupabase(targetSession, { resetViolations: true });
+      const result = await unlockStudentSessionInSupabase(targetSession, {
+        resetViolations: true,
+        examDurationMinutes: matchingExam?.durationMinutes,
+      });
       const cooldownInfo = calculateUnlockCooldown(result.session.lockCount || targetSession.lockCount || 1);
+      const restoredStr = formatRemainingMMSS(result.session.timeRemainingSeconds);
       onUpdateSessions(sessions.map(s => (s.id === sessionId ? result.session : s)));
       onAddAuditLog(
         'BUKA_KUNCI_SISWA',
-        `Operator membuka blokiran ujian (pemblokiran ke-${cooldownInfo.lockCount}), mereset pelanggaran menjadi 0, dan menerapkan masa tunggu ${cooldownInfo.penaltyMinutes} menit untuk siswa: ${studentName}.`
+        `Operator membuka blokiran ujian (pemblokiran ke-${cooldownInfo.lockCount}), memulihkan sisa waktu utuh (${restoredStr}), mereset pelanggaran menjadi 0, dan menerapkan masa tunggu ${cooldownInfo.penaltyMinutes} menit untuk siswa: ${studentName}.`
       );
       if (!result.success && result.error) {
-        alert(`Kunci lokal dibuka (sanksi masa tunggu ${cooldownInfo.penaltyMinutes} menit), namun sinkronisasi Supabase bermasalah: ${result.error}`);
+        setResumeFeedbackToast({
+          type: 'error',
+          message: `Kunci lokal dibuka untuk ${studentName} (sisa waktu ${restoredStr}), namun sinkronisasi Supabase bermasalah: ${result.error}`,
+        });
       } else {
-        alert(
-          `Blokiran ujian siswa "${studentName}" (Pemblokiran ke-${cooldownInfo.lockCount}) berhasil dibuka dan pelanggaran di-reset ke 0!\n\nSiswa dikenakan sanksi waktu tunggu selama ${cooldownInfo.penaltyMinutes} menit sebelum dapat melanjutkan pengerjaan soal.`
-        );
+        setResumeFeedbackToast({
+          type: 'success',
+          message: `Blokiran ujian ${studentName} dibuka! Sisa waktu ${restoredStr} utuh, pelanggaran di-reset ke 0 (masa tunggu ${cooldownInfo.penaltyMinutes} menit).`,
+        });
       }
+      setTimeout(() => {
+        setResumeFeedbackToast(prev =>
+          prev && prev.message.includes(studentName) ? null : prev
+        );
+      }, 9000);
     } finally {
       setIsUnlockingId(null);
     }
@@ -511,10 +532,14 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const handleConfirmAllowResumeExam = async () => {
     const targetSession = resumeConfirmSession;
     if (!targetSession) return;
+    const matchingExam = exams.find(e => e.id === targetSession.examId);
 
     setIsResumingId(targetSession.id);
     try {
-      const result = await allowResumeExam(targetSession.id, targetSession);
+      const result = await allowResumeExam(targetSession.id, targetSession, {
+        examDurationMinutes: matchingExam?.durationMinutes,
+      });
+      const restoredStr = formatRemainingMMSS(result.session.timeRemainingSeconds);
       onUpdateSessions(
         sessions.map(s =>
           s.id === targetSession.id ||
@@ -525,18 +550,18 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       );
       onAddAuditLog(
         'IZINKAN_LANJUTKAN_UJIAN',
-        `Koordinator/Operator mengizinkan ${targetSession.studentName} (${targetSession.nis}) melanjutkan ujian "${targetSession.examTitle || targetSession.examId}" dengan mempertahankan seluruh jawaban terakhir & mereset pelanggaran ke 0.`
+        `Koordinator/Operator mengizinkan ${targetSession.studentName} (${targetSession.nis}) melanjutkan ujian "${targetSession.examTitle || targetSession.examId}" dengan sisa waktu utuh (${restoredStr}), seluruh jawaban dipertahankan, & pelanggaran di-reset ke 0.`
       );
       setResumeConfirmSession(null);
       if (!result.success && result.error) {
         setResumeFeedbackToast({
           type: 'error',
-          message: `Status lokal diperbarui untuk ${targetSession.studentName}, namun sinkronisasi Supabase gagal: ${result.error}`,
+          message: `Status lokal diperbarui untuk ${targetSession.studentName} (sisa waktu ${restoredStr}), namun sinkronisasi Supabase gagal: ${result.error}`,
         });
       } else {
         setResumeFeedbackToast({
           type: 'success',
-          message: `${targetSession.studentName} telah diizinkan melanjutkan ujian. Jawaban terakhir tetap utuh dan pelanggaran di-reset ke 0. Siswa dapat login ulang atau refresh halaman.`,
+          message: `${targetSession.studentName} telah diizinkan melanjutkan ujian! Sisa waktu ${restoredStr} dikembalikan utuh tanpa pengurangan, jawaban aman, dan pelanggaran di-reset ke 0.`,
         });
       }
       setTimeout(() => {
@@ -1648,9 +1673,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                                 Auto-Submit Pelanggaran
                               </span>
                             ) : (
-                              <span className="ml-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
-                                Blokir ke-{lsCooldown.lockCount} · Tunggu {lsCooldown.penaltyMinutes}m
-                              </span>
+                              <>
+                                <span className="ml-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                  {(ls.floatingWindowCount || 0) >= 3
+                                    ? '3x Floating Window'
+                                    : `Blokir ke-${lsCooldown.lockCount}`}
+                                </span>
+                                <span className="ml-1 font-mono text-[10px] font-bold text-sky-800 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded">
+                                  Sisa Waktu Dibekukan: {formatRemainingMMSS(ls.frozenRemainingSeconds ?? ls.timeRemainingSeconds)}
+                                </span>
+                              </>
                             )}
                           </div>
                           <button
@@ -1658,10 +1690,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                             onClick={() => setResumeConfirmSession(ls)}
                             disabled={isResuming}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-60"
-                            title="Izinkan siswa melanjutkan ujian tanpa menghapus jawaban terakhir & reset pelanggaran ke 0"
+                            title="Izinkan siswa melanjutkan ujian dengan sisa waktu utuh, jawaban dipertahankan & pelanggaran di-reset ke 0"
                           >
                             <PlayCircle className="w-3 h-3" />
-                            {isResuming ? 'Memproses...' : 'Izinkan Lanjutkan Ujian'}
+                            {isResuming ? 'Memproses...' : 'Izinkan Melanjutkan'}
                           </button>
                           {!lsDone && (
                             <button
@@ -2053,10 +2085,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                                             ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                                             : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
                                         }`}
-                                        title="Izinkan siswa melanjutkan ujian: seluruh jawaban terakhir dipertahankan & pelanggaran di-reset ke 0"
+                                        title="Izinkan siswa melanjutkan ujian: sisa waktu utuh (tidak berkurang selama terkunci), seluruh jawaban dipertahankan & pelanggaran di-reset ke 0"
                                       >
                                         <PlayCircle className="w-3 h-3" />
-                                        {isResumingRow ? 'Memproses...' : 'Izinkan Lanjutkan Ujian'}
+                                        {isResumingRow ? 'Memproses...' : 'Izinkan Melanjutkan'}
                                       </button>
                                     )}
 
@@ -4207,6 +4239,15 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                       Object.keys(resumeConfirmSession.answers || {}).length
                     )}{' '}
                     soal (tetap utuh)
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Sisa Waktu Dipulihkan</span>
+                  <span className="font-mono font-bold text-sky-700">
+                    {formatRemainingMMSS(
+                      resumeConfirmSession.frozenRemainingSeconds ?? resumeConfirmSession.timeRemainingSeconds
+                    )}{' '}
+                    (utuh, tidak dipotong waktu tunggu)
                   </span>
                 </div>
                 {resumeConfirmSession.lockReason && (

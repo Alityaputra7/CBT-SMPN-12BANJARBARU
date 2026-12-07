@@ -103,11 +103,63 @@ export interface SubmitExamResult {
 export const PENDING_SUBMISSIONS_STORAGE_KEY = 'cbt_pending_submissions';
 export const PENDING_SYNC_OPS_STORAGE_KEY = 'cbt_pending_sync_ops_v1';
 
+export const FLOATING_WINDOW_LOCK_REASON =
+  'Terkunci Otomatis (3x Pelanggaran Floating Window — Sisa Waktu Dibekukan)';
+
 export const FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON =
   'Terkunci & Dikumpulkan Otomatis (3x Pelanggaran Floating Window)';
 
 export const OPERATOR_RESUME_APPROVAL_MESSAGE =
-  'Koordinator/Operator telah mengizinkan Anda melanjutkan ujian. Jawaban sebelumnya telah dipulihkan, harap patuhi peraturan ujian.';
+  'Koordinator/Operator/Guru telah mengizinkan Anda melanjutkan ujian. Jawaban terakhir dan sisa waktu Anda telah dipulihkan utuh — harap patuhi peraturan ujian.';
+
+export interface ResumedExamTiming {
+  restoredRemainingSeconds: number;
+  adjustedStartedAtIso: string;
+  nextEndTimeMs: number;
+}
+
+/**
+ * Pure helper to restore a student's frozen remaining exam time intact upon Operator/Guru unlock/resume.
+ * NEVER deducts the time spent waiting while locked!
+ * Adjusts `started_at` relative to `nowMs` and `restoredRemainingSeconds` so any timestamp-based
+ * duration calculation always produces the exact frozen remaining seconds.
+ */
+export function computeResumedExamTiming(params: {
+  frozenRemainingSeconds?: number | null;
+  timeRemainingSeconds?: number | null;
+  examDurationMinutes?: number;
+  nowMs?: number;
+}): ResumedExamTiming {
+  const nowMs =
+    typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+  const totalDurationSec = Math.max(60, Math.round((params.examDurationMinutes || 90) * 60));
+
+  const frozenCandidate =
+    typeof params.frozenRemainingSeconds === 'number' &&
+    Number.isFinite(params.frozenRemainingSeconds) &&
+    params.frozenRemainingSeconds > 0
+      ? Math.round(params.frozenRemainingSeconds)
+      : null;
+
+  const remainingCandidate =
+    typeof params.timeRemainingSeconds === 'number' &&
+    Number.isFinite(params.timeRemainingSeconds) &&
+    params.timeRemainingSeconds > 0
+      ? Math.round(params.timeRemainingSeconds)
+      : null;
+
+  // Prefer frozenRemainingSeconds -> timeRemainingSeconds; grant 15-min buffer ONLY if time was already <= 0
+  const restoredRemainingSeconds = frozenCandidate ?? remainingCandidate ?? 15 * 60;
+  const elapsedBeforeLockSec = Math.max(0, totalDurationSec - restoredRemainingSeconds);
+  const adjustedStartedAtIso = new Date(nowMs - elapsedBeforeLockSec * 1000).toISOString();
+  const nextEndTimeMs = nowMs + restoredRemainingSeconds * 1000;
+
+  return {
+    restoredRemainingSeconds,
+    adjustedStartedAtIso,
+    nextEndTimeMs,
+  };
+}
 
 export const FRIENDLY_OFFLINE_SUBMIT_MESSAGE =
   'Jawaban Anda sudah tersimpan aman di perangkat ini. Sistem akan mengirimnya otomatis ke server di latar belakang setiap 15 detik.';
@@ -1618,9 +1670,10 @@ export async function recordViolationToSupabase(params: {
       : isFloatingWindow
         ? (session.floatingWindowCount || 0) + 1
         : Math.max(0, Math.round(Number(session.floatingWindowCount) || 0));
-  const isFloatingAutoSubmit = isFloatingWindow && nextFloatingCount >= 3;
-  // For Floating Window strikes 1 & 2, keep session active with strict warning overlay; strike 3 triggers lock + Auto-Submit
-  const isNowLocked = isFloatingWindow ? isFloatingAutoSubmit : nextCount >= maxViolations;
+  const isFloatingLock = isFloatingWindow && nextFloatingCount >= 3;
+  // For Floating Window strikes 1 & 2, keep session active with strict warning overlay;
+  // strike 3 locks session (`status = 'locked'`, `isLocked = true`) and FREEZES exact remaining seconds!
+  const isNowLocked = isFloatingWindow ? isFloatingLock : nextCount >= maxViolations;
   const wasAlreadyLocked = Boolean(session.isLocked || session.status === 'locked');
   const nextLockCount = isNowLocked
     ? wasAlreadyLocked
@@ -1628,6 +1681,14 @@ export async function recordViolationToSupabase(params: {
       : (session.lockCount || 0) + 1
     : Math.max(0, session.lockCount || 0);
   const nowIso = new Date().toISOString();
+  const effectiveRemainingSec = Math.max(
+    0,
+    Math.round(
+      typeof timeRemainingSeconds === 'number' && Number.isFinite(timeRemainingSeconds)
+        ? timeRemainingSeconds
+        : session.frozenRemainingSeconds ?? session.timeRemainingSeconds
+    )
+  );
 
   const updatedSession: StudentExamSession = {
     ...session,
@@ -1637,17 +1698,17 @@ export async function recordViolationToSupabase(params: {
     isLocked: isNowLocked,
     lockCount: nextLockCount,
     unlockCooldownUntil: isNowLocked ? undefined : session.unlockCooldownUntil,
-    status: isFloatingAutoSubmit ? 'completed' : isNowLocked ? 'locked' : 'in_progress',
-    lockReason: isFloatingAutoSubmit
-      ? FLOATING_WINDOW_AUTO_SUBMIT_LOCK_REASON
+    status: isNowLocked ? 'locked' : 'in_progress',
+    lockReason: isFloatingLock
+      ? FLOATING_WINDOW_LOCK_REASON
       : isNowLocked
         ? `Pemblokiran ke-${nextLockCount}: Mencapai batas ${maxViolations}x pelanggaran (${details})`
         : isFloatingWindow
           ? `Peringatan Keras Floating Window (${nextFloatingCount}/3): ${details}`
           : `Pelanggaran ${nextCount}/${maxViolations}: ${details}`,
-    timeRemainingSeconds:
-      typeof timeRemainingSeconds === 'number' ? timeRemainingSeconds : session.timeRemainingSeconds,
-    isOnline: !isFloatingAutoSubmit,
+    timeRemainingSeconds: effectiveRemainingSec,
+    frozenRemainingSeconds: isNowLocked ? effectiveRemainingSec : session.frozenRemainingSeconds,
+    isOnline: true,
     lastHeartbeat: Date.now(),
     updatedAt: nowIso,
   };
@@ -1666,8 +1727,8 @@ export async function recordViolationToSupabase(params: {
       violation_type: violationType,
       description: details,
       violation_number: isFloatingWindow ? nextFloatingCount : nextCount,
-      action_taken: isFloatingAutoSubmit
-        ? 'AUTO_SUBMIT_FLOATING_WINDOW_3/3'
+      action_taken: isFloatingLock
+        ? 'LOCK_FLOATING_WINDOW_3/3_TIME_FROZEN'
         : isFloatingWindow
           ? `FLOATING_WARNING_${nextFloatingCount}/3`
           : isNowLocked
@@ -1738,24 +1799,38 @@ export async function recordViolationToSupabase(params: {
  */
 export async function unlockStudentSessionInSupabase(
   session: StudentExamSession,
-  options: { resetViolations?: boolean } = { resetViolations: true }
+  options: { resetViolations?: boolean; examDurationMinutes?: number; skipCooldown?: boolean } = {
+    resetViolations: true,
+  }
 ): Promise<SessionActionResult> {
-  const { resetViolations = true } = options;
+  const { resetViolations = true, examDurationMinutes, skipCooldown = false } = options;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
+  // Preserve exact frozen remaining seconds intact — NEVER subtract waiting duration while locked!
+  const timing = computeResumedExamTiming({
+    frozenRemainingSeconds: session.frozenRemainingSeconds,
+    timeRemainingSeconds: session.timeRemainingSeconds,
+    examDurationMinutes,
+    nowMs,
+  });
+
   // Progressive Cooldown Penalty: 1st lock = 1m, 2nd = 3m, 3rd = 5m, 4th = 7m...
   const cooldown = calculateUnlockCooldown(session.lockCount || 1);
-  const unlockCooldownUntil = nowMs + cooldown.penaltySeconds * 1000;
+  const unlockCooldownUntil = skipCooldown ? undefined : nowMs + cooldown.penaltySeconds * 1000;
 
   const unlockedSession: StudentExamSession = {
     ...session,
     id: session.nis && session.examId ? buildDeterministicSessionId(session.nis, session.examId) : session.id,
     isLocked: false,
     lockReason: undefined,
-    lockCount: cooldown.lockCount,
+    lockCount: skipCooldown ? 0 : cooldown.lockCount,
     unlockCooldownUntil,
     status: 'in_progress',
+    startedAt: timing.adjustedStartedAtIso,
+    timeRemainingSeconds: timing.restoredRemainingSeconds,
+    frozenRemainingSeconds: undefined,
+    examEndTimeMs: timing.nextEndTimeMs,
     violationsCount: resetViolations ? 0 : session.violationsCount,
     floatingWindowCount: resetViolations ? 0 : (session.floatingWindowCount || 0),
     isOnline: true,
@@ -1773,9 +1848,11 @@ export async function unlockStudentSessionInSupabase(
       const legacyUpdatePayload: Record<string, unknown> = {
         is_locked: false,
         lock_reason: null,
-        lock_count: cooldown.lockCount,
-        unlock_cooldown_until: unlockCooldownUntil,
+        lock_count: skipCooldown ? 0 : cooldown.lockCount,
+        unlock_cooldown_until: unlockCooldownUntil ?? null,
         status: 'in_progress',
+        started_at: timing.adjustedStartedAtIso,
+        time_remaining_seconds: timing.restoredRemainingSeconds,
         violation_count: resetViolations ? 0 : session.violationsCount,
         floating_window_count: resetViolations ? 0 : (session.floatingWindowCount || 0),
         admin_action_at: nowMs,
@@ -1851,7 +1928,8 @@ export async function unlockStudentSessionInSupabase(
  */
 export async function allowResumeExam(
   sessionId: string,
-  existingSession?: StudentExamSession
+  existingSession?: StudentExamSession,
+  options?: { examDurationMinutes?: number }
 ): Promise<SessionActionResult> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1860,14 +1938,15 @@ export async function allowResumeExam(
       ? buildDeterministicSessionId(existingSession.nis, existingSession.examId)
       : sessionId;
 
-  // Preserve remaining exam time; only grant a 15-minute recovery buffer if timer already reached 0
-  const needsTimeBuffer =
-    existingSession &&
-    typeof existingSession.timeRemainingSeconds === 'number' &&
-    existingSession.timeRemainingSeconds <= 0;
-  const restoredTimeSeconds = needsTimeBuffer
-    ? 15 * 60
-    : existingSession?.timeRemainingSeconds ?? 90 * 60;
+  // Restore exact frozen remaining time intact (NEVER deduct locked wait duration!)
+  // and shift started_at so endTime = now + restoredRemainingSeconds.
+  const timing = computeResumedExamTiming({
+    frozenRemainingSeconds: existingSession?.frozenRemainingSeconds,
+    timeRemainingSeconds: existingSession?.timeRemainingSeconds,
+    examDurationMinutes: options?.examDurationMinutes,
+    nowMs,
+  });
+  const restoredTimeSeconds = timing.restoredRemainingSeconds;
 
   const baseLocalSession: StudentExamSession = existingSession
     ? {
@@ -1881,10 +1960,13 @@ export async function allowResumeExam(
         lockCount: 0,
         logoutCount: 0,
         unlockCooldownUntil: undefined,
+        startedAt: timing.adjustedStartedAtIso,
         submittedAt: undefined,
         isOnline: false,
         deviceSessionId: undefined,
         timeRemainingSeconds: restoredTimeSeconds,
+        frozenRemainingSeconds: undefined,
+        examEndTimeMs: timing.nextEndTimeMs,
         lastHeartbeat: nowMs,
         adminActionAt: nowMs,
         updatedAt: nowIso,
@@ -1899,7 +1981,10 @@ export async function allowResumeExam(
         examId: '',
         examTitle: '',
         status: 'in_progress',
+        startedAt: timing.adjustedStartedAtIso,
         timeRemainingSeconds: restoredTimeSeconds,
+        frozenRemainingSeconds: undefined,
+        examEndTimeMs: timing.nextEndTimeMs,
         violationsCount: 0,
         floatingWindowCount: 0,
         isLocked: false,
@@ -1921,20 +2006,20 @@ export async function allowResumeExam(
   if (isSupabaseConfigured && supabase) {
     const client = supabase;
     // Ultra-lightweight payload — NEVER includes `answers_json` or `current_question_index`!
+    // Always writes intact `time_remaining_seconds` and shifted `started_at` so waiting time is NEVER deducted.
     const buildPayload = (includeFloating: boolean, includeExtendedCounters: boolean): Record<string, unknown> => {
       const payload: Record<string, unknown> = {
         status: 'in_progress',
         is_locked: false,
         violation_count: 0,
+        time_remaining_seconds: restoredTimeSeconds,
+        started_at: timing.adjustedStartedAtIso,
         submitted_at: null,
         is_online: false,
         device_session_id: null,
         admin_action_at: nowMs,
         updated_at: nowIso,
       };
-      if (needsTimeBuffer) {
-        payload.time_remaining_seconds = restoredTimeSeconds;
-      }
       if (includeFloating && !floatingWindowColumnUnavailable) {
         payload.floating_window_count = 0;
         payload.lock_reason = null;
@@ -2032,6 +2117,10 @@ export async function allowResumeExam(
       const confirmed: StudentExamSession = returnedRow
         ? {
             ...mapSupabaseRowToSession(returnedRow),
+            timeRemainingSeconds: restoredTimeSeconds,
+            frozenRemainingSeconds: undefined,
+            startedAt: timing.adjustedStartedAtIso,
+            examEndTimeMs: timing.nextEndTimeMs,
             // Keep existing locally-loaded answers intact since monitor UPDATE intentionally omits answers_json
             answers:
               existingSession && Object.keys(existingSession.answers || {}).length > 0
@@ -3110,14 +3199,30 @@ export function mergeActiveStudentSessionWithRemote(params: {
     : Math.max(0, remote.currentQuestionIndex ?? local.currentQuestionIndex ?? 0);
 
   const operatorAddedTime = (remote.extraTimeMinutes || 0) > (local.extraTimeMinutes || 0);
+  const isRemoteRestoredByAdmin =
+    isOperatorResumed ||
+    operatorAddedTime ||
+    (isAdminIntervention && remote.status === 'in_progress' && !remote.isLocked);
   let mergedTimeRemaining: number;
-  if (isOperatorResumed || operatorAddedTime) {
+  if (isRemoteRestoredByAdmin) {
+    // Always restore the exact frozen/preserved remaining seconds from Supabase (never subtract wait time!)
     mergedTimeRemaining =
-      remote.timeRemainingSeconds > 0
-        ? remote.timeRemainingSeconds
-        : local.timeRemainingSeconds > 0
-          ? local.timeRemainingSeconds
-          : defaultDurationSec;
+      (typeof remote.frozenRemainingSeconds === 'number' && remote.frozenRemainingSeconds > 0
+        ? remote.frozenRemainingSeconds
+        : null) ??
+      (remote.timeRemainingSeconds > 0 ? remote.timeRemainingSeconds : null) ??
+      (typeof local.frozenRemainingSeconds === 'number' && local.frozenRemainingSeconds > 0
+        ? local.frozenRemainingSeconds
+        : null) ??
+      (local.timeRemainingSeconds > 0 ? local.timeRemainingSeconds : defaultDurationSec);
+  } else if (remote.isLocked || remote.status === 'locked') {
+    mergedTimeRemaining =
+      (typeof remote.frozenRemainingSeconds === 'number' && remote.frozenRemainingSeconds > 0
+        ? remote.frozenRemainingSeconds
+        : null) ??
+      (remote.timeRemainingSeconds > 0 ? remote.timeRemainingSeconds : null) ??
+      (local.frozenRemainingSeconds ?? local.timeRemainingSeconds) ??
+      defaultDurationSec;
   } else if (remote.timeRemainingSeconds > 0 && local.timeRemainingSeconds > 0) {
     mergedTimeRemaining = Math.min(remote.timeRemainingSeconds, local.timeRemainingSeconds);
   } else {
@@ -3154,6 +3259,7 @@ export function mergeActiveStudentSessionWithRemote(params: {
       answers: mergedAnswers,
       currentQuestionIndex: mergedQuestionIndex,
       timeRemainingSeconds: mergedTimeRemaining,
+      frozenRemainingSeconds: remote.isLocked ? mergedTimeRemaining : undefined,
     };
     const needsBackfill = countAnsweredQuestions(mergedAnswers) > countAnsweredQuestions(remote.answers);
     return {

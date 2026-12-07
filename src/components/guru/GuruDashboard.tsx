@@ -23,7 +23,8 @@ import {
   FileSpreadsheet,
   ShieldAlert,
   Calculator,
-  RefreshCw
+  RefreshCw,
+  PlayCircle
 } from 'lucide-react';
 import { 
   UserAccount, 
@@ -71,6 +72,7 @@ import {
 } from '../../utils/questionWeighting';
 import {
   unlockStudentSessionInSupabase,
+  allowResumeExam,
   calculateUnlockCooldown
 } from '../../services/supabaseExamService';
 
@@ -127,6 +129,11 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
   const [resetTargetSession, setResetTargetSession] = useState<StudentExamSession | null>(null);
   const [breakdownTargetSession, setBreakdownTargetSession] = useState<StudentExamSession | null>(null);
+  const [isResumingId, setIsResumingId] = useState<string | null>(null);
+  const [resumeFeedbackToast, setResumeFeedbackToast] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Export Results Modal State for Guru
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
@@ -276,15 +283,75 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
     }
   };
 
+  const formatRemainingMMSS = (seconds?: number | null): string => {
+    const safeSec =
+      typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0;
+    const mins = Math.floor(safeSec / 60);
+    const secs = safeSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const handleAllowResumeSession = async (sessionId: string, studentName: string) => {
+    const targetSession = sessions.find(s => s.id === sessionId);
+    if (!targetSession) return;
+    const matchingExam = exams.find(e => e.id === targetSession.examId);
+    setIsResumingId(sessionId);
+    try {
+      const result = await allowResumeExam(targetSession.id, targetSession, {
+        examDurationMinutes: matchingExam?.durationMinutes,
+      });
+      const restoredStr = formatRemainingMMSS(result.session.timeRemainingSeconds);
+      onUpdateSessions(
+        sessions.map(s =>
+          s.id === sessionId || (s.nis === targetSession.nis && s.examId === targetSession.examId)
+            ? result.session
+            : s
+        )
+      );
+      if (!result.success && result.error) {
+        setResumeFeedbackToast({
+          type: 'error',
+          message: `Status lokal diperbarui untuk ${studentName} (sisa waktu ${restoredStr}), namun sinkronisasi Supabase gagal: ${result.error}`,
+        });
+      } else {
+        setResumeFeedbackToast({
+          type: 'success',
+          message: `${studentName} telah diizinkan melanjutkan ujian! Sisa waktu ${restoredStr} dikembalikan utuh tanpa pengurangan, jawaban aman, dan pelanggaran di-reset ke 0.`,
+        });
+      }
+      setTimeout(() => {
+        setResumeFeedbackToast(prev => (prev && prev.message.includes(studentName) ? null : prev));
+      }, 9000);
+    } finally {
+      setIsResumingId(null);
+    }
+  };
+
   const handleUnlockSession = async (sessionId: string, studentName: string) => {
     const targetSession = sessions.find(s => s.id === sessionId);
     if (!targetSession) return;
-    const result = await unlockStudentSessionInSupabase(targetSession, { resetViolations: true });
-    const cooldownInfo = calculateUnlockCooldown(result.session.lockCount || targetSession.lockCount || 1);
-    onUpdateSessions(sessions.map(s => (s.id === sessionId ? result.session : s)));
-    alert(
-      `Blokiran ujian siswa "${studentName}" (Pemblokiran ke-${cooldownInfo.lockCount}) berhasil dibuka dan pelanggaran di-reset ke 0! Siswa dikenakan masa tunggu ${cooldownInfo.penaltyMinutes} menit sebelum dapat melanjutkan soal.`
-    );
+    const matchingExam = exams.find(e => e.id === targetSession.examId);
+    setIsResumingId(sessionId);
+    try {
+      const result = await unlockStudentSessionInSupabase(targetSession, {
+        resetViolations: true,
+        examDurationMinutes: matchingExam?.durationMinutes,
+      });
+      const cooldownInfo = calculateUnlockCooldown(result.session.lockCount || targetSession.lockCount || 1);
+      const restoredStr = formatRemainingMMSS(result.session.timeRemainingSeconds);
+      onUpdateSessions(sessions.map(s => (s.id === sessionId ? result.session : s)));
+      setResumeFeedbackToast({
+        type: result.success ? 'success' : 'error',
+        message: result.success
+          ? `Blokiran ${studentName} dibuka! Sisa waktu ${restoredStr} dikembalikan utuh, pelanggaran di-reset ke 0 (masa tunggu ${cooldownInfo.penaltyMinutes} menit).`
+          : `Blokiran lokal ${studentName} dibuka (${restoredStr}), namun sinkronisasi Supabase bermasalah: ${result.error}`,
+      });
+      setTimeout(() => {
+        setResumeFeedbackToast(prev => (prev && prev.message.includes(studentName) ? null : prev));
+      }, 9000);
+    } finally {
+      setIsResumingId(null);
+    }
   };
 
 
@@ -1256,19 +1323,27 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                 {teacherLockedSessions.length > 0 && (
                   <div className="flex flex-wrap gap-2">
                     {teacherLockedSessions.map(ls => (
-                      <div key={ls.id} className="flex items-center gap-2 bg-white border border-rose-300 rounded-lg px-2.5 py-1.5 text-xs">
+                      <div key={ls.id} className="flex flex-wrap items-center gap-2 bg-white border border-rose-300 rounded-lg px-2.5 py-1.5 text-xs">
                         <span className="font-bold text-slate-900">{ls.studentName}</span>
                         <span className="text-slate-500">({ls.className})</span>
                         <span className="font-mono text-[10px] font-bold text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded">
                           {ls.violationsCount}/{maxViolations}
                         </span>
+                        <span className="font-mono text-[10px] font-bold text-sky-800 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded">
+                          Sisa Waktu Dibekukan: {formatRemainingMMSS(ls.frozenRemainingSeconds ?? ls.timeRemainingSeconds)}
+                        </span>
                         <button
-                          onClick={() => handleUnlockSession(ls.id, ls.studentName)}
-                          className="px-2 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 cursor-pointer"
+                          type="button"
+                          disabled={isResumingId === ls.id}
+                          onClick={() => void handleAllowResumeSession(ls.id, ls.studentName)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 text-white rounded hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
+                          title="Izinkan siswa melanjutkan ujian dengan sisa waktu utuh & reset pelanggaran ke 0"
                         >
-                          Buka Kunci
+                          <PlayCircle className="w-3 h-3" />
+                          {isResumingId === ls.id ? 'Memproses...' : 'Izinkan Melanjutkan'}
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleOpenResetSingle(ls)}
                           className="px-2 py-1 text-[11px] font-semibold bg-rose-100 text-rose-800 rounded hover:bg-rose-200 cursor-pointer"
                         >
@@ -1278,6 +1353,32 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {resumeFeedbackToast && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                  resumeFeedbackToast.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-rose-50 border-rose-300 text-rose-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  {resumeFeedbackToast.type === 'success' ? (
+                    <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>{resumeFeedbackToast.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setResumeFeedbackToast(null)}
+                  className="text-[11px] font-semibold underline opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  Tutup
+                </button>
               </div>
             )}
 
@@ -1387,14 +1488,32 @@ export const GuruDashboard: React.FC<GuruDashboardProps> = ({
                             ) : '-'}
                           </td>
                           <td className="py-2 px-3 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                              {(isSessionLocked ||
+                                (isSessionDone &&
+                                  (Boolean(s.lockReason) ||
+                                    s.violationsCount >= maxViolations ||
+                                    (s.floatingWindowCount || 0) >= 3))) && (
+                                <button
+                                  type="button"
+                                  disabled={isResumingId === s.id}
+                                  onClick={() => void handleAllowResumeSession(s.id, s.studentName)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
+                                  title="Izinkan siswa melanjutkan ujian dengan sisa waktu utuh (tidak berkurang selama terkunci), jawaban aman & pelanggaran di-reset ke 0"
+                                >
+                                  <PlayCircle className="w-3 h-3" />
+                                  {isResumingId === s.id ? 'Memproses...' : 'Izinkan Melanjutkan'}
+                                </button>
+                              )}
                               {isSessionLocked && (
                                 <button
-                                  onClick={() => handleUnlockSession(s.id, s.studentName)}
-                                  className="px-2 py-1 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded transition-colors shadow-2xs cursor-pointer"
-                                  title="Buka blokiran ujian siswa agar bisa melanjutkan ujian"
+                                  type="button"
+                                  disabled={isResumingId === s.id}
+                                  onClick={() => void handleUnlockSession(s.id, s.studentName)}
+                                  className="px-2 py-1 text-[11px] font-semibold bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded transition-colors cursor-pointer disabled:opacity-60"
+                                  title="Buka kunci dengan sanksi masa tunggu progresif (sisa waktu tetap utuh)"
                                 >
-                                  Buka Kunci / Izinkan Lanjut
+                                  Buka Kunci
                                 </button>
                               )}
                               {(s.isOnline || s.deviceSessionId || s.status === 'in_progress' || isSessionLocked) && onResetLoginSession && (

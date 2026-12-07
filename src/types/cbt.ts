@@ -185,6 +185,8 @@ export interface StudentExamSession {
   startedAt?: string;
   submittedAt?: string;
   timeRemainingSeconds: number;
+  frozenRemainingSeconds?: number;
+  examEndTimeMs?: number;
   violationsCount: number;
   floatingWindowCount?: number;
   isLocked: boolean;
